@@ -1,0 +1,4012 @@
+-- Rampas_de_Color.lua — Aseprite 1.3+
+-- Suite unificada de Color para Pixel Art (sin parpadeos, cuadros fijos 16x16 px y ventanas autoajustadas/bloqueadas):
+--   1) Ventana principal "Rampas de Color":
+--        * Fusion de Color Shading v2.0 + Color Hue v1.0 + Color Shades
+--        * 4 rampas de 1 color (Shade [Sol/Arco], Light, Hue [Paso/Armon]) + Puente FG<->BG [Suave/RGB/HSL]
+--        * Historial + Pines dorados, vista de valores [Gris], Auto Pick inteligente y [+] a paleta con Ctrl+Z
+--   2) Boton integrado [Paleta] -> "Mapa de Paleta":
+--        * Puentes entre rampas ACTIVADOS por defecto (convergencia a sombra/luz raiz, grises con temperatura
+--          y flujo cromatico hacia rampas vecinas en espacio perceptual; desactivable en 1 clic para comparar)
+--        * Selector previo de familias (Gris, Tierra, Rojo, Oro, Verde, Agua, Azul, Viol.) con sub-variantes
+--          automaticas cuando eliges pocas familias (ej. "Solo Rojos" genera Rojo Calido, Puro y Vino + Grises)
+--        * Perfiles de estilo (Estandar, Cozy, Pastel, Intenso, Sombrio), controles deterministas + boton [Azar],
+--          semilla desde FG o Pines, candado individual por rampa y aplicacion a la paleta del sprite con Ctrl+Z
+
+if _G.__ESTUDIO_COLOR_DLG then
+  local old = _G.__ESTUDIO_COLOR_DLG
+  if _G.__ESTUDIO_COLOR_SAVE then pcall(_G.__ESTUDIO_COLOR_SAVE) end
+  _G.__ESTUDIO_COLOR_DLG, _G.__ESTUDIO_COLOR_SAVE = nil, nil
+  pcall(function() old:close() end)
+end
+
+if _G.__RAMPAS_COLOR_DLG then
+  local prev = _G.__RAMPAS_COLOR_DLG
+  if _G.__RAMPAS_COLOR_SAVE then pcall(_G.__RAMPAS_COLOR_SAVE) end
+  _G.__RAMPAS_COLOR_DLG, _G.__RAMPAS_COLOR_SAVE = nil, nil
+  pcall(function() prev:close() end)
+  return
+end
+
+--------------------------------------------------------------------------------
+-- Preferencias persistentes
+--------------------------------------------------------------------------------
+local PREF_KEY = "rampas_de_color"
+
+local function plainTable(value)
+  if type(value) ~= "table" and type(value) ~= "userdata" then return value end
+  local result = {}
+  local ok = pcall(function()
+    for k, v in pairs(value) do result[k] = plainTable(v) end
+  end)
+  return ok and result or {}
+end
+
+local function allPrefs()
+  if type(_G.__PAPERDOLL_WIN_PREFS) == "table" then return _G.__PAPERDOLL_WIN_PREFS end
+  local preferences = {}
+  pcall(function()
+    local path = app.fs.joinPath(app.fs.userConfigPath, "paperdoll_windows.json")
+    if app.fs.isFile(path) and json and json.decode then
+      local file = io.open(path, "r")
+      if file then
+        local raw = file:read("*a")
+        file:close()
+        if raw and raw ~= "" then preferences = plainTable(json.decode(raw)) end
+      end
+    end
+  end)
+  if type(preferences) ~= "table" then preferences = {} end
+  _G.__PAPERDOLL_WIN_PREFS = preferences
+  return preferences
+end
+
+local function clamp(v, lo, hi)
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+local function round(v)
+  return math.floor(v + 0.5)
+end
+
+local prefsRoot = allPrefs()
+local saved = prefsRoot[PREF_KEY] or prefsRoot["estudio_de_color"]
+if type(saved) ~= "table" then saved = {} end
+
+--------------------------------------------------------------------------------
+-- Motor matematico de color (RGB, HSL, espacio perceptual Lab y Puentes de Rampas)
+--------------------------------------------------------------------------------
+local C = {}
+
+function C.toRgb(col)
+  if not col then return Color{r=128, g=128, b=128, a=255} end
+  local ok, r, g, b, a = pcall(function()
+    return col.red, col.green, col.blue, col.alpha
+  end)
+  if not ok or type(r) ~= "number" then
+    return Color{r=128, g=128, b=128, a=255}
+  end
+  return Color{
+    r=clamp(round(r), 0, 255),
+    g=clamp(round(g), 0, 255),
+    b=clamp(round(b), 0, 255),
+    a=clamp(round(a or 255), 0, 255),
+  }
+end
+
+function C.rgbKey(col)
+  return (col.red * 65536) + (col.green * 256) + col.blue
+end
+
+function C.sameRgb(a, b)
+  if not a or not b then return false end
+  return a.red == b.red and a.green == b.green and a.blue == b.blue and a.alpha == b.alpha
+end
+
+function C.hex(col)
+  return string.format("#%02X%02X%02X", col.red, col.green, col.blue)
+end
+
+function C.luma(col)
+  return 0.2126 * col.red + 0.7152 * col.green + 0.0722 * col.blue
+end
+
+function C.toGray(col)
+  local y = clamp(round(C.luma(col)), 0, 255)
+  return Color{r=y, g=y, b=y, a=col.alpha}
+end
+
+function C.lerp(a, b, t)
+  return a + (b - a) * t
+end
+
+function C.lerpRgb(c1, c2, t)
+  return Color{
+    r=clamp(round(C.lerp(c1.red, c2.red, t)), 0, 255),
+    g=clamp(round(C.lerp(c1.green, c2.green, t)), 0, 255),
+    b=clamp(round(C.lerp(c1.blue, c2.blue, t)), 0, 255),
+    a=clamp(round(C.lerp(c1.alpha, c2.alpha, t)), 0, 255),
+  }
+end
+
+function C.rgbToHsl(col)
+  local r, g, b = col.red / 255, col.green / 255, col.blue / 255
+  local maxC = math.max(r, g, b)
+  local minC = math.min(r, g, b)
+  local l = (maxC + minC) * 0.5
+  local d = maxC - minC
+  if d < 1e-6 then return 0, 0, l, false end
+  local s = (l > 0.5) and (d / (2 - maxC - minC)) or (d / (maxC + minC))
+  local h
+  if maxC == r then h = ((g - b) / d) % 6
+  elseif maxC == g then h = ((b - r) / d) + 2
+  else h = ((r - g) / d) + 4 end
+  return (h * 60) % 360, clamp(s, 0, 1), clamp(l, 0, 1), true
+end
+
+local function hue2rgb(p, q, t)
+  t = t % 1
+  if t < 1/6 then return p + (q - p) * 6 * t end
+  if t < 1/2 then return q end
+  if t < 2/3 then return p + (q - p) * (2/3 - t) * 6 end
+  return p
+end
+
+function C.hslToRgb(h, s, l, a)
+  h = ((h % 360) + 360) % 360
+  s = clamp(s, 0, 1)
+  l = clamp(l, 0, 1)
+  local r, g, b
+  if s < 1e-6 then
+    r, g, b = l, l, l
+  else
+    local q = (l < 0.5) and (l * (1 + s)) or (l + s - l * s)
+    local p = 2 * l - q
+    local hk = h / 360
+    r = hue2rgb(p, q, hk + 1/3)
+    g = hue2rgb(p, q, hk)
+    b = hue2rgb(p, q, hk - 1/3)
+  end
+  return Color{
+    r=clamp(round(r * 255), 0, 255),
+    g=clamp(round(g * 255), 0, 255),
+    b=clamp(round(b * 255), 0, 255),
+    a=clamp(round(a or 255), 0, 255),
+  }
+end
+
+function C.lerpHsl(c1, c2, t)
+  local h1, s1, l1, hasH1 = C.rgbToHsl(c1)
+  local h2, s2, l2, hasH2 = C.rgbToHsl(c2)
+  local h
+  if not hasH1 and not hasH2 then h = 0
+  elseif not hasH1 then h = h2
+  elseif not hasH2 then h = h1
+  else
+    local dh = ((h2 - h1 + 540) % 360) - 180
+    h = (h1 + dh * t) % 360
+  end
+  return C.hslToRgb(h, C.lerp(s1, s2, t), C.lerp(l1, l2, t), C.lerp(c1.alpha, c2.alpha, t))
+end
+
+local function srgbToLin(u)
+  u = u / 255
+  return (u <= 0.04045) and (u / 12.92) or (((u + 0.055) / 1.055) ^ 2.4)
+end
+
+local function linToSrgb(u)
+  u = clamp(u, 0, 1)
+  local s = (u <= 0.0031308) and (12.92 * u) or (1.055 * (u ^ (1 / 2.4)) - 0.055)
+  return clamp(round(s * 255), 0, 255)
+end
+
+local function cbrtSigned(x)
+  if x >= 0 then return x ^ (1 / 3) end
+  return -((-x) ^ (1 / 3))
+end
+
+function C.rgbToLab(col)
+  local r, g, b = srgbToLin(col.red), srgbToLin(col.green), srgbToLin(col.blue)
+  local l = cbrtSigned(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  local m = cbrtSigned(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  local s = cbrtSigned(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+  return
+    0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+end
+
+function C.labToRgb(L, a, b, alpha)
+  local l_ = L + 0.3963377774 * a + 0.2158037573 * b
+  local m_ = L - 0.1055613458 * a - 0.0638541728 * b
+  local s_ = L - 0.0894841775 * a - 1.2914855480 * b
+  local l, m, s = l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_
+  local r  =  4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+  local g  = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+  local bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+  return Color{
+    r=linToSrgb(r), g=linToSrgb(g), b=linToSrgb(bl),
+    a=clamp(round(alpha or 255), 0, 255),
+  }
+end
+
+function C.lerpLab(c1, c2, t)
+  if t <= 0 then return C.toRgb(c1) end
+  if t >= 1 then return C.toRgb(c2) end
+  local L1, a1, b1 = C.rgbToLab(c1)
+  local L2, a2, b2 = C.rgbToLab(c2)
+  return C.labToRgb(
+    C.lerp(L1, L2, t), C.lerp(a1, a2, t), C.lerp(b1, b2, t),
+    C.lerp(c1.alpha, c2.alpha, t)
+  )
+end
+
+-- Ajusta la luminancia perceptual L de un color conservando su cromaticidad a,b
+function C.withLabL(col, targetL)
+  local _, a, b = C.rgbToLab(col)
+  local atten = 1.0
+  if targetL < 0.22 then atten = clamp(targetL / 0.22, 0.25, 1)
+  elseif targetL > 0.88 then atten = clamp((1.02 - targetL) / 0.14, 0.15, 1) end
+  return C.labToRgb(clamp(targetL, 0.04, 0.985), a * atten, b * atten, col.alpha)
+end
+
+local function shiftTowardHue(h, targetHue, maxDeg)
+  local dh = ((targetHue - h + 540) % 360) - 180
+  if math.abs(dh) <= maxDeg then return targetHue end
+  return (h + (dh >= 0 and maxDeg or -maxDeg)) % 360
+end
+
+function C.shadeSun(base, u, hueAmt, satAmt, lightAmt)
+  if u == 0 then return C.toRgb(base) end
+  local h, s, l = C.rgbToHsl(base)
+  local mag = math.abs(u)
+  local curve = mag ^ 1.15
+  local satBoost = mag * (satAmt / 100) * 0.65
+  s = C.lerp(s, 1, clamp(satBoost, 0, 0.85))
+  local lightDelta = curve * (lightAmt / 100) * (u < 0 and 0.82 or 0.72)
+  if u < 0 then l = C.lerp(l, 0, clamp(lightDelta, 0, 0.92))
+  else l = C.lerp(l, 1, clamp(lightDelta, 0, 0.90)) end
+  local shifted = C.hslToRgb(h, s, l, base.alpha)
+  local targetH = (u >= 0) and 50 or 215
+  local _, ts, tl = C.rgbToHsl(shifted)
+  local tint = C.hslToRgb(targetH, math.max(ts, 0.45), tl, base.alpha)
+  local mix = clamp((mag ^ 1.05) * (hueAmt / 60) * 0.65, 0, 0.75)
+  return C.lerpRgb(shifted, tint, mix)
+end
+
+function C.shadeArc(base, u, hueAmt, satAmt, lightAmt)
+  if u == 0 then return C.toRgb(base) end
+  local h, s, l, hasHue = C.rgbToHsl(base)
+  local mag = math.abs(u)
+  local deg = mag * hueAmt * 1.35
+  if hasHue then h = shiftTowardHue(h, u < 0 and 240 or 60, deg)
+  else h = (u < 0) and 225 or 55 end
+  local satFactor = (satAmt / 100) * 0.65
+  if u < 0 then
+    s = C.lerp(s, math.min(1, s + 0.45), clamp(mag * satFactor, 0, 0.85))
+    l = C.lerp(l, 0, clamp((mag ^ 1.1) * (lightAmt / 100) * 0.82, 0, 0.92))
+  else
+    local hiSat = (mag > 0.6) and C.lerp(s, 0, clamp((mag - 0.4) * satFactor, 0, 0.6))
+      or C.lerp(s, 1, clamp(mag * satFactor * 0.4, 0, 0.5))
+    s = hiSat
+    l = C.lerp(l, 1, clamp((mag ^ 1.1) * (lightAmt / 100) * 0.78, 0, 0.92))
+  end
+  return C.hslToRgb(h, s, l, base.alpha)
+end
+
+local HARMONY_LEFT  = {-30, -120, -150, -60, -90, -165, -45}
+local HARMONY_RIGHT = { 30,  120,  180,  60, 150,   90,  45}
+
+function C.buildRamps(st)
+  local base = (st.activeSlot == 2) and st.baseBg or st.baseFg
+  local count = clamp(st.swatchCount, 3, 15)
+  local centerIdx = math.floor(count / 2) + 1
+  local leftSpan = math.max(1, centerIdx - 1)
+  local rightSpan = math.max(1, count - centerIdx)
+  local h, s, l = C.rgbToHsl(base)
+  local shade, light, sat, hue = {}, {}, {}, {}
+
+  for idx = 1, count do
+    if idx == centerIdx then
+      local copy = C.toRgb(base)
+      shade[idx], light[idx], sat[idx], hue[idx] = copy, copy, copy, copy
+    else
+      local u = (idx < centerIdx) and ((idx - centerIdx) / leftSpan) or ((idx - centerIdx) / rightSpan)
+      local mag = math.abs(u)
+      if st.shadeMode == "Arco" then
+        shade[idx] = C.shadeArc(base, u, st.hueShift, st.satShift, st.lightShift)
+      else
+        shade[idx] = C.shadeSun(base, u, st.hueShift, st.satShift, st.lightShift)
+      end
+      local lAmt = clamp((mag ^ 1.05) * (st.lightShift / 100) * 0.78, 0, 0.92)
+      local nl = (u < 0) and C.lerp(l, 0, lAmt) or C.lerp(l, 1, lAmt)
+      light[idx] = C.hslToRgb(h, s, nl, base.alpha)
+
+      local sAmt = clamp(mag * math.max(0.25, st.satShift / 100) * 0.85, 0, 0.95)
+      local ns = (u < 0) and C.lerp(s, 0, sAmt) or C.lerp(s, 1, sAmt)
+      sat[idx] = C.hslToRgb(h, ns, l, base.alpha)
+
+      if st.hueMode == "Armon" then
+        local ang = (idx < centerIdx)
+          and (HARMONY_LEFT[centerIdx - idx] or (-180 * (centerIdx - idx) / leftSpan))
+          or (HARMONY_RIGHT[idx - centerIdx] or (180 * (idx - centerIdx) / rightSpan))
+        hue[idx] = C.hslToRgb((h + ang) % 360, math.max(s, 0.22), clamp(l, 0.15, 0.85), base.alpha)
+      else
+        local hDeg = u * math.max(8, st.hueShift) * 1.6
+        hue[idx] = C.hslToRgb((h + hDeg) % 360, math.max(s, 0.15), l, base.alpha)
+      end
+    end
+  end
+
+  local bridge = {}
+  local totalBridge = st.bridgeSteps + 2
+  for i = 1, totalBridge do
+    local t = (i - 1) / (totalBridge - 1)
+    if i == 1 then bridge[i] = C.toRgb(st.baseFg)
+    elseif i == totalBridge then bridge[i] = C.toRgb(st.baseBg)
+    elseif st.bridgeMode == "RGB" then bridge[i] = C.lerpRgb(st.baseFg, st.baseBg, t)
+    elseif st.bridgeMode == "HSL" then bridge[i] = C.lerpHsl(st.baseFg, st.baseBg, t)
+    else bridge[i] = C.lerpLab(st.baseFg, st.baseBg, t) end
+  end
+
+  return {shade=shade, light=light, sat=sat, hue=hue, bridge=bridge, centerIndex=centerIdx}
+end
+
+--------------------------------------------------------------------------------
+-- Paleta UI y constantes fijas compartidas (16x16 px por muestra)
+--------------------------------------------------------------------------------
+local PAL = {
+  surface=Color{r=37, g=37, b=37},
+  bar=Color{r=50, g=50, b=50},
+  button=Color{r=69, g=69, b=69},
+  hover=Color{r=88, g=88, b=88},
+  active=Color{r=62, g=124, b=204},
+  bridgeOn=Color{r=48, g=138, b=104},
+  line=Color{r=22, g=22, b=22},
+  text=Color{r=234, g=234, b=234},
+  dim=Color{r=172, g=172, b=172},
+  input=Color{r=26, g=26, b=26},
+  markDark=Color{r=20, g=20, b=20},
+  markLight=Color{r=245, g=245, b=245},
+  pinGold=Color{r=245, g=200, b=66},
+}
+
+local SWATCH_W = 16
+local SWATCH_H = 16
+local ROW_GAP = 3
+local LABEL_COL_W = 72
+local STRIP_X = LABEL_COL_W + 3
+local PLUS_W = 16
+local MIN_HEADER_W = 224
+local MIN_COMPACT_H = 187
+local SLIDER_TRACK_FIXED_W = 144
+local MAX_CHIPS = 16
+
+local function deserializeColors(list, maxItems)
+  local out = {}
+  if type(list) ~= "table" then return out end
+  for _, item in ipairs(list) do
+    if type(item) == "table" and type(item.r) == "number" then
+      out[#out + 1] = Color{
+        r=clamp(round(item.r), 0, 255),
+        g=clamp(round(item.g or 0), 0, 255),
+        b=clamp(round(item.b or 0), 0, 255),
+        a=255,
+      }
+      if #out >= maxItems then break end
+    end
+  end
+  return out
+end
+
+local function serializeColors(list)
+  local out = {}
+  for _, col in ipairs(list or {}) do
+    out[#out + 1] = {r=col.red, g=col.green, b=col.blue}
+  end
+  return out
+end
+
+local DEFAULT_FAMS = {gray=true, earth=true, red=true, gold=true, green=true, cyan=false, blue=true, violet=true}
+local savedPal = type(saved.pal) == "table" and saved.pal or {}
+local isPalV4 = (tonumber(savedPal.palVer) == 4)
+local initFams = {}
+for k, defVal in pairs(DEFAULT_FAMS) do
+  if type(savedPal.fams) == "table" and savedPal.fams[k] ~= nil then
+    initFams[k] = savedPal.fams[k] == true
+  else
+    initFams[k] = defVal
+  end
+end
+
+local state = {
+  baseFg = C.toRgb(app.fgColor),
+  baseBg = C.toRgb(app.bgColor),
+  activeSlot = (tonumber(saved.activeSlot) == 2) and 2 or 1,
+  autoPick = saved.autoPick ~= false,
+  grayPreview = false,
+  showSettings = saved.showSettings == true,
+  shadeMode = (saved.shadeMode == "Arco") and "Arco" or "Sol",
+  hueMode = (saved.hueMode == "Armon") and "Armon" or "Paso",
+  bridgeMode = (saved.bridgeMode == "RGB" or saved.bridgeMode == "HSL") and saved.bridgeMode or "Suave",
+  swatchCount = clamp(round(tonumber(saved.swatchCount) or 7), 3, 15),
+  bridgeSteps = clamp(round(tonumber(saved.bridgeSteps) or 4), 1, 14),
+  hueShift = clamp(round(tonumber(saved.hueShift) or 28), 0, 60),
+  satShift = clamp(round(tonumber(saved.satShift) or 35), 0, 100),
+  lightShift = clamp(round(tonumber(saved.lightShift) or 62), 10, 100),
+  pinned = deserializeColors(saved.pinned, 8),
+  history = deserializeColors(saved.history, 16),
+  ramps = nil,
+  hoverInfo = nil,
+  hoverZone = nil,
+  -- Estado del Mapa de Paleta procedural (v4: total de colores + familias elegibles + red editable)
+  pal = {
+    layoutMode = (isPalV4 and type(savedPal.layoutMode) == "string") and savedPal.layoutMode or "Red",
+    tool = "pick", -- "pick" | "bridge" | "branch" | "erase"
+    grayView = false,
+    totalColors = isPalV4 and clamp(round(tonumber(savedPal.totalColors) or 24), 3, 64) or 24,
+    bridgePct = isPalV4 and clamp(round(tonumber(savedPal.bridgePct) or 65), 0, 100) or 65,
+    bridgeLen = clamp(round(tonumber(savedPal.bridgeLen) or 3), 1, 8),
+    hueOffset = isPalV4 and clamp(round(tonumber(savedPal.hueOffset) or 0), -180, 180) or 0,
+    satScale = isPalV4 and clamp(round(tonumber(savedPal.satScale) or 100), 20, 160) or 100,
+    contrast = isPalV4 and clamp(round(tonumber(savedPal.contrast) or 100), 40, 130) or 100,
+    seed = isPalV4 and clamp(round(tonumber(savedPal.seed) or 1), 1, 9999) or 1,
+    fams = initFams,
+    baseGrid = {},
+    grid = {},
+    undo = {},
+    redo = {},
+    anchor = nil,
+    lastBridge = nil,
+    uniqueCount = 0,
+    customEdited = false,
+  },
+}
+
+local dlg, palDlg, boundsTimer, fgListener, bgListener, siteListener, spriteListener
+local watchedSprite = nil
+local closing, internalColorSet = false, false
+local savedPos = (type(saved.x) == "number" and type(saved.y) == "number"
+  and math.abs(saved.x) <= 16000 and math.abs(saved.y) <= 16000)
+  and {x=round(saved.x), y=round(saved.y)} or nil
+local savedPalPos = (type(savedPal.x) == "number" and type(savedPal.y) == "number"
+  and math.abs(savedPal.x) <= 16000 and math.abs(savedPal.y) <= 16000)
+  and {x=round(savedPal.x), y=round(savedPal.y)} or nil
+local chromeW, chromeH = nil, nil
+local palChromeW, palChromeH = nil, nil
+local boundsDirty = 0
+local zones = {}
+local layoutKey = nil
+local palCache = {sprite=nil, dirty=true, map={}}
+local sliderDrag = nil
+local editState = nil
+
+local F = {}
+local P = {}
+
+local function contains(x, y, r)
+  return r and x >= r.x and y >= r.y and x < r.x + r.width and y < r.y + r.height
+end
+
+local function drawArrow(gc, cx, cy, up)
+  gc.color = PAL.text
+  if up then
+    gc:fillRect(Rectangle(cx, cy - 2, 1, 1))
+    gc:fillRect(Rectangle(cx - 1, cy - 1, 3, 1))
+    gc:fillRect(Rectangle(cx - 2, cy, 5, 1))
+    gc:fillRect(Rectangle(cx - 3, cy + 1, 7, 1))
+  else
+    gc:fillRect(Rectangle(cx - 3, cy - 2, 7, 1))
+    gc:fillRect(Rectangle(cx - 2, cy - 1, 5, 1))
+    gc:fillRect(Rectangle(cx - 1, cy, 3, 1))
+    gc:fillRect(Rectangle(cx, cy + 1, 1, 1))
+  end
+end
+
+local function drawBtn(gc, rect, label, active, hover, customActiveCol)
+  gc.color = active and (customActiveCol or PAL.active) or (hover and PAL.hover or PAL.button)
+  gc:fillRect(rect)
+  gc.color = PAL.line
+  gc:strokeRect(rect)
+  if label and label ~= "" then
+    local sz = gc:measureText(label)
+    gc.color = PAL.text
+    gc:fillText(label, rect.x + math.floor((rect.width - sz.width) / 2), rect.y + math.floor((rect.height - sz.height) / 2))
+  end
+end
+
+--------------------------------------------------------------------------------
+-- Mapa de Paleta Procedural e Interactivo (P) — Total de colores + Familias + Red 18x11
+--------------------------------------------------------------------------------
+local GRID_COLS = 18
+local GRID_ROWS = 11
+local CELL_SZ = 16
+local GRID_W = GRID_COLS * CELL_SZ + 2 -- 290 px
+local GRID_H = GRID_ROWS * CELL_SZ + 2 -- 178 px
+local PAL_MIN_W = GRID_W + 6           -- 296 px
+
+local LAYOUT_MODES = {"Red", "Arbol", "Sueltas", "Vacio"}
+local TOOLS = {
+  {id="pick",   label="Elegir"},
+  {id="bridge", label="Puente"},
+  {id="branch", label="Rama"},
+  {id="erase",  label="Borrar"},
+}
+
+local FAMILIES = {
+  {id="gray",   label="Gris"},
+  {id="earth",  label="Tierra"},
+  {id="red",    label="Rojo"},
+  {id="gold",   label="Oro"},
+  {id="green",  label="Verde"},
+  {id="cyan",   label="Agua"},
+  {id="blue",   label="Azul"},
+  {id="violet", label="Viol."},
+}
+
+local function labInSrgb(L, a, b)
+  local l_ = L + 0.3963377774 * a + 0.2158037573 * b
+  local m_ = L - 0.1055613458 * a - 0.0638541728 * b
+  local s_ = L - 0.0894841775 * a - 1.2914855480 * b
+  local l, m, s = l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_
+  local r  =  4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+  local g  = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+  local bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+  return r >= 0 and r <= 1 and g >= 0 and g <= 1 and bl >= 0 and bl <= 1
+end
+
+local function gamutLabColor(targetL, a, b, headroom)
+  local L = clamp(targetL, 0.05, 0.985)
+  local hr = headroom or 0.96
+  if labInSrgb(L, a, b) then
+    return C.labToRgb(L, a * hr, b * hr, 255)
+  end
+  local lo, hi = 0.0, 1.0
+  for _ = 1, 10 do
+    local mid = (lo + hi) * 0.5
+    if labInSrgb(L, a * mid, b * mid) then lo = mid else hi = mid end
+  end
+  local k = lo * hr
+  return C.labToRgb(L, a * k, b * k, 255)
+end
+
+-- Ajusta la luminancia perceptual de 'col' para lograr exactamente la luma en escala de grises targetY (0..255)
+-- conservando su matiz y croma dentro del gamut sRGB real.
+local function withTargetLuma(col, targetY)
+  local ty = clamp(targetY, 6, 250)
+  local _, a, b = C.rgbToLab(col)
+  local lo, hi = 0.04, 0.99
+  local best = col
+  local bestErr = math.huge
+  for _ = 1, 11 do
+    local mid = (lo + hi) * 0.5
+    local cand = gamutLabColor(mid, a, b, 0.99)
+    local y = C.luma(cand)
+    local err = math.abs(y - ty)
+    if err < bestErr then bestErr, best = err, cand end
+    if y < ty then lo = mid else hi = mid end
+  end
+  return best
+end
+
+-- Ajuste directo no destructivo en espacio perceptual: Matiz (-180..180), Saturacion (20..160%), Contraste (40..130%).
+-- Los polos extremos (el negro mas oscuro y el blanco mas claro de la paleta) se amortiguan suavemente
+-- para que sigan funcionando como anclas utilizables incluso al bajar Contraste.
+local function gradeColor(col, hueOffset, satScale, contrast)
+  if hueOffset == 0 and satScale == 100 and contrast == 100 then
+    return C.toRgb(col)
+  end
+  local L, a, b = C.rgbToLab(col)
+  local cFac = contrast / 100
+  local edgeW = 0
+  if L < 0.24 then edgeW = clamp((0.24 - L) / 0.12, 0, 1)
+  elseif L > 0.90 then edgeW = clamp((L - 0.90) / 0.08, 0, 1) end
+  local effC = C.lerp(cFac, 1.0 + (cFac - 1.0) * 0.35, edgeW)
+  local L2 = clamp(0.54 + (L - 0.54) * effC, 0.06, 0.985)
+  local rad = math.rad(hueOffset)
+  local cs, sn = math.cos(rad), math.sin(rad)
+  local a1 = a * cs - b * sn
+  local b1 = a * sn + b * cs
+  local sc = satScale / 100
+  return gamutLabColor(L2, a1 * sc, b1 * sc, 0.98)
+end
+
+local function cellKey(x, y) return y * 100 + x end
+
+local function cloneGrid(g)
+  local out = {}
+  for k, col in pairs(g or {}) do
+    out[k] = C.toRgb(col)
+  end
+  return out
+end
+
+--==============================================================================
+-- MOTOR "CAMINO POR EL CIRCULO" (LCH perceptual)
+--  * La luz de cada tono medio la dicta su matiz (amarillo claro, azul/violeta oscuro).
+--  * Dos polos compartidos de croma bajo: Oscuro (negro tintado) y Claro (crema).
+--  * Ruta fria:   Oscuro -> Azul -> Agua -> Verde -> Claro
+--    Ruta calida: Claro -> Oro -> (Naranja) -> Rojo -> Violeta -> Oscuro
+--    Tierra (cafe): rama independiente para no enlodar Oro/Rojo/Violeta (o arco principal si es la unica calida).
+--  * Muestreo a distancia perceptual pareja (mismo "tamano de paso" en toda la red).
+--  * Familias opuestas solo se unen por los polos; si falta una familia intermedia
+--    el tramo se desatura (no inventa colores vivos de familias no elegidas).
+--==============================================================================
+local FAM_ANCHORS = {
+  red    = {h=27,  L=0.54, C=0.205},
+  earth  = {h=48,  L=0.49, C=0.078},
+  gold   = {h=88,  L=0.82, C=0.155},
+  green  = {h=140, L=0.70, C=0.165},
+  cyan   = {h=195, L=0.68, C=0.115},
+  blue   = {h=258, L=0.50, C=0.150},
+  violet = {h=305, L=0.47, C=0.130},
+}
+local FAM_ORDER  = {"red", "earth", "gold", "green", "cyan", "blue", "violet"}
+local COOL_ORDER = {"blue", "cyan", "green"}    -- de oscuro a claro
+local WARM_ORDER = {"gold", "red"}              -- arco calido limpio (Tierra y Viol. van en ramas propias si conviven)
+local DIRS4 = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+
+local function seededRng(seed)
+  local s = ((seed or 1) * 7919 + 104729) % 2147483647
+  if s <= 0 then s = s + 2147483646 end
+  return function()
+    s = (s * 48271) % 2147483647
+    return s / 2147483647
+  end
+end
+
+local function lchColor(L, Cc, H)
+  local r = math.rad(H)
+  return gamutLabColor(L, Cc * math.cos(r), Cc * math.sin(r), 0.99)
+end
+
+local function colorLch(col)
+  local L, a, b = C.rgbToLab(col)
+  return L, math.sqrt(a * a + b * b), (math.deg(math.atan(b, a)) % 360)
+end
+
+-- Siguiente matiz siempre "bajando" por el circulo (sentido del anillo); tolera subidas pequenas
+local function unwrapDown(prev, h)
+  local d = (prev - h) % 360
+  if d > 335 then d = d - 360 end
+  return prev - d
+end
+
+-- Trayectoria fina entre keyframes {L, C, H}; devuelve puntos y distancia acumulada perceptual.
+-- Si faltan familias intermedias (gap grande), interpola por cuerda (a,b) para NO inventar matices no elegidos.
+local function buildFinePath(keys)
+  local pts = {}
+  local SUB = 36
+  for k = 1, #keys - 1 do
+    local k1, k2 = keys[k], keys[k + 1]
+    local gap = math.abs(k2.H - k1.H)
+    local isRedViolet = (k1.fam == "red" and k2.fam == "violet")
+    local isPoleSeg = (k1.fam == nil or k2.fam == nil)
+    local wChord = (isRedViolet or isPoleSeg) and 0 or clamp((gap - 68) / 40, 0, 1)
+    local r1, r2 = math.rad(k1.H), math.rad(k2.H)
+    local a1, b1 = k1.C * math.cos(r1), k1.C * math.sin(r1)
+    local a2, b2 = k2.C * math.cos(r2), k2.C * math.sin(r2)
+    local j0 = (k == 1) and 0 or 1
+    for j = j0, SUB do
+      local t = j / SUB
+      local L = C.lerp(k1.L, k2.L, t)
+      local col
+      if wChord <= 0 then
+        col = lchColor(L, C.lerp(k1.C, k2.C, t), C.lerp(k1.H, k2.H, t))
+      else
+        local Cc = C.lerp(k1.C, k2.C, t)
+        local Hr = math.rad(C.lerp(k1.H, k2.H, t))
+        local ap, bp = Cc * math.cos(Hr), Cc * math.sin(Hr)
+        local ac, bc = C.lerp(a1, a2, t), C.lerp(b1, b2, t)
+        col = gamutLabColor(L, C.lerp(ap, ac, wChord), C.lerp(bp, bc, wChord), 0.99)
+      end
+      local l2, oa, ob = C.rgbToLab(col)
+      local keyId = nil
+      if j == SUB then keyId = k + 1 elseif k == 1 and j == 0 then keyId = 1 end
+      pts[#pts + 1] = {col=col, L=l2, a=oa, b=ob, key=keyId}
+    end
+  end
+  local cum = {0}
+  for i = 2, #pts do
+    local p, q = pts[i - 1], pts[i]
+    cum[i] = cum[i - 1] + math.sqrt((p.L - q.L) ^ 2 + (p.a - q.a) ^ 2 + (p.b - q.b) ^ 2)
+  end
+  return pts, cum
+end
+
+local function pickAt(pts, cum, s)
+  local lo, hi = 1, #pts
+  while hi - lo > 1 do
+    local mid = (lo + hi) // 2
+    if cum[mid] < s then lo = mid else hi = mid end
+  end
+  local i = (math.abs(cum[lo] - s) <= math.abs(cum[hi] - s)) and lo or hi
+  return pts[i].col
+end
+
+-- n colores interiores a distancia pareja (sin incluir los extremos)
+local function sampleInterior(keys, n)
+  local out, keyIdx = {}, {}
+  local pts, cum = buildFinePath(keys)
+  local total = cum[#cum]
+  if n <= 0 then return out, keyIdx, total end
+  local sPos = {}
+  for k = 1, n do
+    sPos[k] = total * k / (n + 1)
+    out[k] = pickAt(pts, cum, sPos[k])
+  end
+  for i = 1, #pts do
+    if pts[i].key then
+      local best, bd = 1, math.huge
+      for k = 1, n do
+        local d = math.abs(sPos[k] - cum[i])
+        if d < bd then bd, best = d, k end
+      end
+      keyIdx[pts[i].key] = best
+    end
+  end
+  return out, keyIdx, total
+end
+
+-- n colores incluyendo ambos extremos
+local function sampleInclusive(keys, n)
+  local pts, cum = buildFinePath(keys)
+  local total = cum[#cum]
+  local out = {}
+  if n == 1 then
+    out[1] = pickAt(pts, cum, total * 0.5)
+    return out
+  end
+  for k = 1, n do out[k] = pickAt(pts, cum, total * (k - 1) / (n - 1)) end
+  return out
+end
+
+-- Fase 1: conjunto exacto de N colores (independiente del layout Red/Arbol/Sueltas)
+local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
+  local N = clamp(round(totalColors or 24), 3, 64)
+  local bPct = clamp(round(bridgePct or 65), 0, 100)
+  local rnd = seededRng(seed)
+  local first = (seed or 1) == 1
+  local hasGray   = famsMap.gray == true
+  local hasEarth  = famsMap.earth == true
+  local hasViolet = famsMap.violet == true
+  local prof = {
+    darkH  = first and (hasViolet and 278 or 262) or ((hasViolet and 266 or 252) + rnd() * 28),
+    lightH = first and 104   or (95 + rnd() * 20),
+    darkL  = first and 0.17  or (0.155 + rnd() * 0.035),
+    lightL = first and 0.962 or (0.945 + rnd() * 0.025),
+    darkC  = first and 0.028 or (0.020 + rnd() * 0.024),
+    lightC = first and 0.034 or (0.022 + rnd() * 0.028),
+    satMul = first and 1.0   or (0.82 + rnd() * 0.32),
+  }
+  local fam = {}
+  for _, id in ipairs(FAM_ORDER) do
+    local d = FAM_ANCHORS[id]
+    local jh = first and 0 or ((rnd() - 0.5) * 12)
+    local jl = first and 0 or ((rnd() - 0.5) * 0.05)
+    fam[id] = {id=id, h=(d.h + jh) % 360, L=clamp(d.L + jl, 0.35, 0.9), C=d.C * prof.satMul}
+  end
+
+  local cool, warm = {}, {}
+  for _, id in ipairs(COOL_ORDER) do if famsMap[id] then cool[#cool + 1] = fam[id] end end
+  for _, id in ipairs(WARM_ORDER) do if famsMap[id] then warm[#warm + 1] = fam[id] end end
+  -- Si Tierra o Viol. conviven con otros calidos, van en ramas independientes para no robar/enlodar Oro, Naranja ni Rojo!
+  local earthSeparate  = hasEarth and (#warm > 0)
+  if hasEarth and #warm == 0 then warm[#warm + 1] = fam.earth end
+  local violetSeparate = hasViolet and (#warm > 0)
+  if hasViolet and #warm == 0 then warm[#warm + 1] = fam.violet end
+  local nChrom = #cool + #warm
+  local dark  = {L=prof.darkL,  C=prof.darkC,  H=prof.darkH}
+  local light = {L=prof.lightL, C=prof.lightC, H=prof.lightH}
+  local data = {mode="ring", N=N}
+
+  local seen = {}
+  local function uniq(col)
+    local k = C.rgbKey(col)
+    local tries = 0
+    while seen[k] and tries < 60 do
+      tries = tries + 1
+      local L, a, b = C.rgbToLab(col)
+      local dir = (tries % 2 == 1) and 1 or -1
+      col = gamutLabColor(clamp(L + dir * 0.006 * math.ceil(tries / 2), 0.03, 0.99), a, b, 1.0)
+      k = C.rgbKey(col)
+    end
+    seen[k] = true
+    return col
+  end
+  local function uniqList(list) for i = 1, #list do list[i] = uniq(list[i]) end end
+
+  -- Modo independiente: rampas separadas que no comparten colores (Conexion 0% o muy pocos colores)
+  local function independent()
+    data.mode = "loose"
+    local list = {}
+    if hasGray then list[#list + 1] = {id="gray"} end
+    for _, f in ipairs(cool) do list[#list + 1] = f end
+    for _, f in ipairs(warm) do list[#list + 1] = f end
+    if earthSeparate then list[#list + 1] = fam.earth end
+    if violetSeparate then list[#list + 1] = fam.violet end
+    if #list == 0 then list[1] = {id="gray"} end
+    while #list > N do table.remove(list) end
+    local per, extra = N // #list, N % #list
+    data.ramps = {}
+    for i, f in ipairs(list) do
+      local n = per + ((i <= extra) and 1 or 0)
+      local keys
+      if f.id == "gray" then
+        local cols = {}
+        local lEnd = unwrapDown(dark.H, light.H)
+        for k = 1, n do
+          local t = (n == 1) and 0.5 or ((k - 1) / (n - 1))
+          local L = C.lerp(dark.L + 0.02, light.L - 0.01, t)
+          local Cc = C.lerp(0.022, 0.018, t)
+          local H = C.lerp(dark.H, lEnd, t)
+          cols[k] = lchColor(L, Cc, H)
+        end
+        uniqList(cols)
+        data.ramps[#data.ramps + 1] = cols
+      else
+        local dd = ((dark.H - f.h + 540) % 360) - 180
+        local dl = ((light.H - f.h + 540) % 360) - 180
+        keys = {
+          {L=dark.L + 0.04, C=f.C * 0.30, H=f.h + dd * 0.35},
+          {L=f.L, C=f.C, H=f.h},
+          {L=light.L - 0.03, C=f.C * 0.30, H=f.h + dl * 0.35},
+        }
+        local cols = sampleInclusive(keys, n)
+        uniqList(cols)
+        data.ramps[#data.ramps + 1] = cols
+      end
+    end
+    return data
+  end
+
+  if bPct == 0 or nChrom == 0 then return independent() end
+
+  -- Reparto del presupuesto (identico para Red y Arbol: Arbol es Red girado 90 grados)
+  local avail = N - 2
+  local G = hasGray and clamp(round(avail * 0.2), 2, 9) or 0
+  local ringShare = 0.40 + 0.60 * (bPct / 100)
+  local ringBudget = math.max(0, avail - G) * ringShare
+  local Ad = (#cool > 0) and (ringBudget * #cool / nChrom) or 0
+  local Bd = (#warm > 0) and (ringBudget * #warm / nChrom) or 0
+  local W = G
+  if not hasGray then
+    local mn = math.huge
+    if Ad > 0 then mn = math.min(mn, Ad) end
+    if Bd > 0 then mn = math.min(mn, Bd) end
+    W = clamp(round(mn * 0.45), 1, 9)
+  end
+  local kMin = hasGray and 2 or 1
+  local capA = (#warm == 0) and 8 or 5
+  local capB = (#cool == 0) and 8 or 5
+  local kA = (#cool > 0) and clamp(round((Ad - W) / 2), kMin, capA) or 0
+  local kB = (#warm > 0) and clamp(round((Bd - W) / 2), kMin, capB) or 0
+  while kA + kB > 10 do
+    if kA >= kB then kA = kA - 1 else kB = kB - 1 end
+  end
+  local function ringSize()
+    return 2 + G + ((kA > 0) and (2 * kA + W) or 0) + ((kB > 0) and (2 * kB + W) or 0)
+  end
+  while ringSize() > N do
+    if kA > kMin and kA >= kB then kA = kA - 1
+    elseif kB > kMin then kB = kB - 1
+    elseif kA > kMin then kA = kA - 1
+    elseif W > 1 then
+      W = W - 1
+      if hasGray then G = W end
+    else break end
+  end
+  if ringSize() > N then
+    -- Para micro-paletas conectadas (ej. 3 a 5 colores con Conexion > 0), crear 1 tira continua armonica
+    if bPct > 0 and nChrom > 0 then
+      local chain = {{L=dark.L, C=dark.C, H=dark.H}}
+      local prev = dark.H
+      for _, f in ipairs(cool) do
+        local hh = unwrapDown(prev, f.h)
+        chain[#chain + 1] = {L=f.L, C=f.C, H=hh, fam=f.id}
+        prev = hh
+      end
+      if #cool > 0 and #warm > 0 then
+        local lh = unwrapDown(prev, light.H)
+        chain[#chain + 1] = {L=light.L, C=light.C, H=lh}
+        prev = lh
+      end
+      for _, f in ipairs(warm) do
+        local hh = unwrapDown(prev, f.h)
+        chain[#chain + 1] = {L=f.L, C=f.C, H=hh, fam=f.id}
+        prev = hh
+      end
+      if #warm == 0 or #cool == 0 then
+        chain[#chain + 1] = {L=light.L, C=light.C, H=unwrapDown(prev, light.H)}
+      end
+      local cols = sampleInclusive(chain, N)
+      uniqList(cols)
+      data.mode = "loose"
+      data.ramps = {cols}
+      return data
+    end
+    return independent()
+  end
+
+  -- Reservar espacio para ramas independientes de Tierra (cafe) y Viol. cuando conviven con otros calidos
+  local minBranchReserve = 0
+  if earthSeparate and N >= 14 then minBranchReserve = minBranchReserve + 3 end
+  if violetSeparate and N >= 18 then minBranchReserve = minBranchReserve + 3 end
+  while ringSize() > (N - minBranchReserve) and (N - minBranchReserve) >= 8 do
+    if kA > kMin and kA >= kB then kA = kA - 1
+    elseif kB > kMin then kB = kB - 1
+    elseif kA > kMin then kA = kA - 1
+    elseif W > 2 then
+      W = W - 1
+      if hasGray then G = W end
+    else break end
+  end
+
+  local A = (kA > 0) and (2 * kA + W) or 0
+  local B = (kB > 0) and (2 * kB + W) or 0
+  local branchTotal = N - (2 + G + A + B)
+
+  local function routeKeys(startPole, famList, endPole)
+    local keys = {{L=startPole.L, C=startPole.C, H=startPole.H}}
+    local prev = startPole.H
+    for _, f in ipairs(famList) do
+      local hh = unwrapDown(prev, f.h)
+      keys[#keys + 1] = {L=f.L, C=f.C, H=hh, fam=f.id}
+      prev = hh
+    end
+    local lastH = prev
+    local endH = unwrapDown(prev, endPole.H)
+    -- Si el ultimo nodo es Rojo yendo al polo oscuro, curvar suave hacia carmesi/vino (~355) sin cruzar por azul/gris
+    if #famList > 0 and famList[#famList].id == "red" and endPole == dark then
+      endH = prev - 34
+    end
+    keys[#keys + 1] = {L=endPole.L, C=endPole.C, H=endH}
+    return keys
+  end
+
+  data.dark  = uniq(lchColor(dark.L, dark.C, dark.H))
+  data.light = uniq(lchColor(light.L, light.C, light.H))
+  local darkY  = C.luma(data.dark)
+  local lightY = C.luma(data.light)
+  data.kA, data.kB, data.W = kA, kB, W
+  data.cool, data.warm, data.gray, data.branches = {}, {}, {}, {}
+  data.famNode = {}
+  local stepSum, stepCnt = 0, 0
+
+  if A > 0 then
+    local keys = routeKeys(dark, cool, light)
+    local cols, keyIdx, total = sampleInterior(keys, A)
+    -- Jerarquia estricta de valor en escala de grises (frios ligeramente mas profundos: curva t^1.12)
+    for i = 1, A do
+      local t = i / (A + 1)
+      local targetY = C.lerp(darkY, lightY, t ^ 1.12)
+      cols[i] = withTargetLuma(cols[i], targetY)
+    end
+    uniqList(cols)
+    data.cool = cols
+    stepSum, stepCnt = stepSum + total, stepCnt + (A + 1)
+    for ki, kd in ipairs(keys) do
+      if kd.fam and keyIdx[ki] then data.famNode[kd.fam] = {route="cool", idx=keyIdx[ki]} end
+    end
+  end
+  if B > 0 then
+    local keys = routeKeys(light, warm, dark)
+    local cols, keyIdx, total = sampleInterior(keys, B)
+    -- Jerarquia estricta de valor en escala de grises (calidos ligeramente mas claros que frios, sin lavar el rojo a salmon)
+    for i = 1, B do
+      local tFromDark = (B + 1 - i) / (B + 1) -- i=1 cerca de luz, i=B cerca de oscuro
+      local targetY = C.lerp(darkY, lightY, tFromDark ^ 1.0)
+      cols[i] = withTargetLuma(cols[i], targetY)
+    end
+    uniqList(cols)
+    data.warm = cols
+    stepSum, stepCnt = stepSum + total, stepCnt + (B + 1)
+    for ki, kd in ipairs(keys) do
+      if kd.fam and keyIdx[ki] then data.famNode[kd.fam] = {route="warm", idx=keyIdx[ki]} end
+    end
+  end
+  local ringStep = (stepCnt > 0) and (stepSum / stepCnt) or 0.11
+
+  if G > 0 then
+    -- Grises armonicos con temperatura sutil continua (nunca gris muerto 0% ni colorizado)
+    local cols = {}
+    local lEnd = unwrapDown(dark.H, light.H)
+    for i = 1, G do
+      local t = i / (G + 1)
+      local Cc = C.lerp(0.022, 0.018, t)
+      local H  = C.lerp(dark.H, lEnd, t)
+      local rawG = lchColor(C.lerp(dark.L, light.L, t), Cc, H)
+      cols[i] = withTargetLuma(rawG, C.lerp(darkY, lightY, t))
+    end
+    uniqList(cols)
+    data.gray = cols
+  end
+
+  -- Ramas independientes:
+  -- Prioridad #1: Tierra (cafe) en su propia rama limpia cuando convive con Oro/Rojo.
+  -- Prioridad #2: Viol. en su propia rama contenida (no roba tonos a rojos, naranjas ni cafes).
+  -- Prioridad #3: Verde bosque oscuro curvando hacia azules oscuros / polo oscuro.
+  if branchTotal > 0 then
+    local fams = {}
+    local hasGreen, hasBlueOrCyan = false, false
+    for _, f in ipairs(cool) do
+      if f.id == "green" then hasGreen = true end
+      if f.id == "blue" or f.id == "cyan" then hasBlueOrCyan = true end
+    end
+    local needDarkForest = hasGreen and hasBlueOrCyan
+
+    if earthSeparate then fams[#fams + 1] = fam.earth end
+    if violetSeparate then fams[#fams + 1] = fam.violet end
+    if needDarkForest then
+      for _, f in ipairs(cool) do if f.id == "green" then fams[#fams + 1] = f end end
+    end
+    for _, f in ipairs(cool) do
+      if not (needDarkForest and f.id == "green") then fams[#fams + 1] = f end
+    end
+    for _, f in ipairs(warm) do fams[#fams + 1] = f end
+    local slots = {}
+    for pass = 1, 4 do
+      for _, f in ipairs(fams) do slots[#slots + 1] = {f=f, pass=pass} end
+    end
+    local minNeeded = (earthSeparate and 1 or 0) + (violetSeparate and 1 or 0) + (needDarkForest and 1 or 0)
+    local nb = clamp(math.max(math.ceil(branchTotal / 5), math.min(minNeeded, math.floor(branchTotal / 2))), 1, #slots)
+    while nb < #slots and math.ceil(branchTotal / nb) > 9 do nb = nb + 1 end
+    local per, extra = branchTotal // nb, branchTotal % nb
+    local chromaByPass = {0.54, 0.55, 0.78, 0.34}
+    local driftByPass = {0, 0, 14, -14}
+    for b = 1, nb do
+      local sl = slots[b]
+      local n = per + ((b <= extra) and 1 or 0)
+      if n > 0 then
+        local isEarthBrown  = (sl.f.id == "earth" and sl.pass == 1 and earthSeparate)
+        local isVioletClean = (sl.f.id == "violet" and sl.pass == 1 and violetSeparate)
+        local isDarkForest  = (sl.f.id == "green" and sl.pass == 1 and needDarkForest)
+        local node = data.famNode[sl.f.id]
+        if isEarthBrown then
+          -- Anclar la rama de cafes en el lado calido claro (Oro o inicio del arco calido)
+          node = data.famNode.gold or ((B > 0) and {route="warm", idx=1} or {route="cool", idx=math.max(1, #data.cool)})
+        elseif isVioletClean then
+          -- Anclar la rama de violetas en el extremo oscuro (azul oscuro o rojo oscuro) sin invadir naranjas ni cafes
+          node = (A > 0) and {route="cool", idx=1} or ((B > 0) and {route="warm", idx=#data.warm} or nil)
+        end
+        local route = node and node.route or ((A > 0) and "cool" or "warm")
+        local list = data[route]
+        local idx = node and node.idx or math.max(1, #list // 2)
+        if not isEarthBrown and not isVioletClean then
+          if sl.pass == 3 then idx = idx - 2 elseif sl.pass == 4 then idx = idx + 2 end
+        end
+        idx = clamp(idx, 1, #list)
+        local nodeCol = list[idx]
+        local L0, C0, H0 = colorLch(nodeCol)
+        local towardDark = (isDarkForest or isEarthBrown) and true or (isVioletClean and false or (L0 >= 0.60))
+        if not isDarkForest and not isEarthBrown and not isVioletClean and (sl.pass == 2 or sl.pass == 4) then towardDark = not towardDark end
+        local pole = towardDark and dark or light
+        local dh = ((pole.H - H0 + 540) % 360) - 180
+        local endL = towardDark and (pole.L + 0.04) or (pole.L - 0.04)
+        local cm = isDarkForest and 0.72 or (isEarthBrown and 0.50 or chromaByPass[sl.pass])
+        local keys
+        if isDarkForest then
+          -- Rama de verde bosque oscuro que conecta hacia los tonos oscuros azulosos y el polo oscuro
+          local midH = shiftTowardHue(H0, 168, 24)
+          local darkBlueH = (dark.H >= 195 and dark.H <= 275) and dark.H or 236
+          local endH = shiftTowardHue(midH, darkBlueH, 74)
+          keys = {
+            {L=L0, C=C0, H=H0},
+            {L=C.lerp(L0, endL, 0.48), C=C0 * 0.70, H=midH},
+            {L=pole.L + 0.03, C=math.max(pole.C, C0 * 0.44), H=endH},
+          }
+        elseif isEarthBrown then
+          -- Rama independiente de cafes/tierra (caramelo/arena -> cafe medio -> chocolate/sombra calida)
+          local ef = fam.earth
+          keys = {
+            {L=math.min(0.76, math.max(0.62, L0 - 0.06)), C=math.min(0.088, ef.C * 1.05), H=ef.h + 12},
+            {L=ef.L, C=ef.C, H=ef.h},
+            {L=pole.L + 0.06, C=math.max(pole.C, ef.C * 0.54), H=ef.h - 14},
+          }
+        elseif isVioletClean then
+          -- Rama contenida de violetas (morado oscuro -> violeta medio -> lila suave), nunca invade rojos ni cafes
+          local vf = fam.violet
+          keys = {
+            {L=0.32, C=vf.C * 0.72, H=(vf.h - 10) % 360},
+            {L=vf.L, C=vf.C * 0.92, H=vf.h},
+            {L=0.72, C=vf.C * 0.62, H=(vf.h + 14) % 360},
+          }
+        else
+          keys = {
+            {L=L0, C=C0, H=H0},
+            {L=(L0 + endL) * 0.5, C=C0 * cm, H=H0 + dh * 0.25 + driftByPass[sl.pass]},
+            {L=endL, C=math.max(pole.C, C0 * cm * 0.45), H=H0 + dh * 0.45 + driftByPass[sl.pass]},
+          }
+        end
+        local pts, cum = buildFinePath(keys)
+        local total = cum[#cum]
+        local stepB = (isDarkForest or isEarthBrown or isVioletClean) and (total / n) or math.min(total / n, ringStep)
+        local cols = {}
+        local startY = isEarthBrown and math.min(188, C.luma(nodeCol) - 18)
+          or (isVioletClean and math.max(darkY + 26, C.luma(nodeCol) + 12) or C.luma(nodeCol))
+        local yStep = isDarkForest and 44 or (isEarthBrown and 38 or (isVioletClean and 34 or 22))
+        local targetEndY
+        if isDarkForest then
+          targetEndY = math.max(darkY + 14, math.min(startY - n * yStep, 58))
+        elseif towardDark then
+          targetEndY = math.max(darkY + 12, startY - n * yStep)
+        else
+          targetEndY = math.min(lightY - 18, startY + n * yStep)
+        end
+        for k = 1, n do
+          local rawC = pickAt(pts, cum, stepB * k)
+          cols[k] = withTargetLuma(rawC, C.lerp(startY, targetEndY, k / n))
+        end
+        uniqList(cols)
+        data.branches[#data.branches + 1] = {route=route, idx=idx, colors=cols}
+      end
+    end
+  end
+
+  return data
+end
+
+-- Fase 2: acomoda el MISMO conjunto de colores segun el layout.
+-- Regla: dos cuadros solo quedan pegados si son pasos consecutivos de una misma rampa.
+local function buildProceduralGrid(totalColors, famsMap, layoutMode, seed, bridgePct)
+  local g = {}
+  if layoutMode == "Vacio" then return g end
+  local data = generatePaletteSet(totalColors, famsMap, seed, bridgePct)
+
+  local function inb(x, y) return x >= 1 and x <= GRID_COLS and y >= 1 and y <= GRID_ROWS end
+  local function occ(x, y) return inb(x, y) and g[cellKey(x, y)] ~= nil end
+  local function put(x, y, col) if inb(x, y) then g[cellKey(x, y)] = col end end
+
+  -- Coloca una rampa suelta en un tramo horizontal libre con margen vacio alrededor
+  local function placeLoose(cols)
+    local n = #cols
+    local i0 = 1
+    while i0 <= n do
+      local len = math.min(GRID_COLS, n - i0 + 1)
+      local placed = false
+      for tryLen = len, 1, -1 do
+        for y = 1, GRID_ROWS do
+          for x = 1, GRID_COLS - tryLen + 1 do
+            local ok = not (occ(x - 1, y) or occ(x + tryLen, y))
+            if ok then
+              for k = 0, tryLen - 1 do
+                local cx = x + k
+                if occ(cx, y) or occ(cx, y - 1) or occ(cx, y + 1) then ok = false; break end
+              end
+            end
+            if ok then
+              for k = 0, tryLen - 1 do put(x + k, y, cols[i0 + k]) end
+              i0 = i0 + tryLen
+              placed = true
+              break
+            end
+          end
+          if placed then break end
+        end
+        if placed then break end
+      end
+      if not placed then
+        for y = 1, GRID_ROWS do
+          for x = 1, GRID_COLS do
+            if i0 <= n and not occ(x, y) then put(x, y, cols[i0]); i0 = i0 + 1 end
+          end
+        end
+        break
+      end
+    end
+  end
+
+  -- Hace crecer una rama desde un nodo: cada celda nueva solo puede tocar a su celda previa
+  local function growPath(sx, sy, cols, prefDirs)
+    local n = #cols
+    local path, tent = {}, {}
+    local budget = 3000
+    local function okT(x, y, px, py)
+      if not inb(x, y) or occ(x, y) or tent[cellKey(x, y)] then return false end
+      for _, d in ipairs(DIRS4) do
+        local nx, ny = x + d[1], y + d[2]
+        if not (nx == px and ny == py) and (occ(nx, ny) or tent[cellKey(nx, ny)]) then return false end
+      end
+      return true
+    end
+    local function dfs(px, py, dir, depth)
+      if depth > n then return true end
+      budget = budget - 1
+      if budget <= 0 then return false end
+      local order = {}
+      if dir then order[1] = dir end
+      for _, d in ipairs(prefDirs) do if d ~= dir then order[#order + 1] = d end end
+      for _, d in ipairs(order) do
+        local x, y = px + d[1], py + d[2]
+        if okT(x, y, px, py) then
+          tent[cellKey(x, y)] = true
+          path[depth] = {x, y}
+          if dfs(x, y, d, depth + 1) then return true end
+          tent[cellKey(x, y)] = nil
+          path[depth] = nil
+        end
+      end
+      return false
+    end
+    if dfs(sx, sy, nil, 1) then
+      for i, c in ipairs(path) do put(c[1], c[2], cols[i]) end
+      return true
+    end
+    return false
+  end
+
+  -- Coloca una lista de rampas sueltas centradas cada una en su propia fila con margen limpio
+  local function placeLooseBatch(listOfRamps)
+    local rows = {}
+    for _, cols in ipairs(listOfRamps) do
+      local i0 = 1
+      while i0 <= #cols do
+        local chunk = {}
+        local take = math.min(GRID_COLS - 2, #cols - i0 + 1)
+        for k = 0, take - 1 do chunk[#chunk + 1] = cols[i0 + k] end
+        rows[#rows + 1] = chunk
+        i0 = i0 + take
+      end
+    end
+    local nR = #rows
+    if nR == 0 then return end
+    if nR <= GRID_ROWS then
+      local stepY = (nR <= 6) and 2 or 1
+      while (nR - 1) * stepY + 1 > GRID_ROWS and stepY > 1 do stepY = stepY - 1 end
+      local startY = math.max(1, (GRID_ROWS - ((nR - 1) * stepY + 1)) // 2 + 1)
+      for rIdx, chunk in ipairs(rows) do
+        local y = startY + (rIdx - 1) * stepY
+        local x0 = math.max(1, (GRID_COLS - #chunk) // 2 + 1)
+        for k, c in ipairs(chunk) do put(x0 + k - 1, y, c) end
+      end
+    else
+      for _, chunk in ipairs(rows) do placeLoose(chunk) end
+    end
+  end
+
+  --============================================================================
+  -- Rampas independientes (Conexion 0%) o layout "Sueltas"
+  --============================================================================
+  if data.mode == "loose" then
+    placeLooseBatch(data.ramps)
+    return g
+  end
+
+  if layoutMode == "Sueltas" then
+    local batch = {}
+    local main = {}
+    if #data.cool > 0 then
+      main[1] = data.dark
+      for _, c in ipairs(data.cool) do main[#main + 1] = c end
+      main[#main + 1] = data.light
+      batch[#batch + 1] = main
+      if #data.warm > 0 then
+        local rev = {}
+        for i = #data.warm, 1, -1 do rev[#rev + 1] = data.warm[i] end
+        batch[#batch + 1] = rev
+      end
+    else
+      main[1] = data.dark
+      for i = #data.warm, 1, -1 do main[#main + 1] = data.warm[i] end
+      main[#main + 1] = data.light
+      batch[#batch + 1] = main
+    end
+    if #data.gray > 0 then batch[#batch + 1] = data.gray end
+    for _, br in ipairs(data.branches) do batch[#batch + 1] = br.colors end
+    placeLooseBatch(batch)
+    return g
+  end
+
+  --============================================================================
+  -- "Arbol" (tronco central vertical + ramas abiertas izq/der) vs "Red" (anillo cerrado)
+  --============================================================================
+  local W, kA, kB = data.W, data.kA, data.kB
+  local cells = {cool={}, warm={}}
+  local cx, cy
+
+  if layoutMode == "Arbol" then
+    local trunkH = #data.gray + 2
+    local yt = clamp((GRID_ROWS - trunkH) // 2 + 1, 1, GRID_ROWS - trunkH + 1)
+    local yb = yt + trunkH - 1
+    local xc = math.floor(GRID_COLS / 2) -- columna central 9 (8 celdas izq, 9 der)
+    put(xc, yb, data.dark)
+    put(xc, yt, data.light)
+    for i, col in ipairs(data.gray) do put(xc, yb - i, col) end
+
+    -- Selecciona filas espaciadas para ramas horizontales abiertas (con aire entre ramas)
+    local function pickLimbRows(nItems, maxSideCols, bottomToTop)
+      if nItems <= 0 then return {} end
+      local minB = math.max(1, math.ceil(nItems / maxSideCols))
+      local idealB = clamp(math.ceil(nItems / 4), minB, 5)
+      -- Preferir filas del tronco con separacion >= 2; si faltan, expandir al lienzo 1..GRID_ROWS
+      local rows = {}
+      local function collectSpaced(yStart, yEnd, step)
+        local out = {}
+        for y = yStart, yEnd, step do out[#out + 1] = y end
+        return out
+      end
+      local cand = bottomToTop and collectSpaced(yb, yt, -2) or collectSpaced(yt, yb, 2)
+      if #cand < idealB then
+        cand = bottomToTop and collectSpaced(math.min(GRID_ROWS, yb + 1), math.max(1, yt - 1), -2)
+                           or collectSpaced(math.max(1, yt - 1), math.min(GRID_ROWS, yb + 1), 2)
+      end
+      if #cand < idealB then
+        cand = bottomToTop and collectSpaced(GRID_ROWS, 1, -2) or collectSpaced(1, GRID_ROWS, 2)
+      end
+      if #cand < minB then
+        cand = bottomToTop and collectSpaced(GRID_ROWS, 1, -1) or collectSpaced(1, GRID_ROWS, 1)
+      end
+      local nb = math.min(idealB, #cand)
+      for i = 1, nb do
+        local idx = (nb == 1) and math.ceil(#cand / 2) or (1 + round((i - 1) * (#cand - 1) / (nb - 1)))
+        rows[i] = cand[idx]
+      end
+      return rows
+    end
+
+    -- Frios brotan como ramas horizontales abiertas hacia la IZQUIERDA (de abajo oscuro a arriba claro)
+    if #data.cool > 0 then
+      local leftMax = xc - 1
+      local rows = pickLimbRows(#data.cool, leftMax, true)
+      local nb = #rows
+      local per, extra = #data.cool // nb, #data.cool % nb
+      local pos = 1
+      for b = 1, nb do
+        local len = per + ((b <= extra) and 1 or 0)
+        local y = rows[b]
+        for k = 1, len do
+          cells.cool[pos] = {xc - k, y}
+          pos = pos + 1
+        end
+      end
+    end
+
+    -- Calidos brotan como ramas horizontales abiertas hacia la DERECHA (de abajo oscuro a arriba claro, suave al tronco)
+    if #data.warm > 0 then
+      local rightMax = GRID_COLS - xc
+      local rows = pickLimbRows(#data.warm, rightMax, true)
+      local nb = #rows
+      local per, extra = #data.warm // nb, #data.warm % nb
+      local pos = #data.warm
+      for b = 1, nb do
+        local len = per + ((b <= extra) and 1 or 0)
+        local y = rows[b]
+        for k = 1, len do
+          cells.warm[pos] = {xc + k, y}
+          pos = pos - 1
+        end
+      end
+    end
+
+    cx, cy = xc, (yt + yb) / 2
+  else
+    local w = W + 2
+    local h = kA + kB + 1
+    local x0 = (GRID_COLS - w) // 2 + 1
+    local x1 = x0 + w - 1
+    local y0 = (GRID_ROWS - h) // 2 + 1
+    local ym = y0 + kA
+    local y1 = ym + kB
+    put(x0, ym, data.dark)
+    put(x1, ym, data.light)
+    if kA > 0 then
+      for y = ym - 1, y0, -1 do cells.cool[#cells.cool + 1] = {x0, y} end
+      for x = x0 + 1, x1 - 1 do cells.cool[#cells.cool + 1] = {x, y0} end
+      for y = y0, ym - 1 do cells.cool[#cells.cool + 1] = {x1, y} end
+    end
+    if kB > 0 then
+      for y = ym + 1, y1 do cells.warm[#cells.warm + 1] = {x1, y} end
+      for x = x1 - 1, x0 + 1, -1 do cells.warm[#cells.warm + 1] = {x, y1} end
+      for y = y1, ym + 1, -1 do cells.warm[#cells.warm + 1] = {x0, y} end
+    end
+    for i, col in ipairs(data.gray) do put(x0 + i, ym, col) end
+    cx, cy = (x0 + x1) / 2, ym
+  end
+
+  for i, c in ipairs(cells.cool) do put(c[1], c[2], data.cool[i]) end
+  for i, c in ipairs(cells.warm) do put(c[1], c[2], data.warm[i]) end
+
+  for _, br in ipairs(data.branches) do
+    local list = cells[br.route]
+    local placed = false
+    for _, off in ipairs({0, 1, -1, 2, -2, 3, -3}) do
+      local c = list[br.idx + off]
+      if c then
+        local ox, oy = c[1] - cx, c[2] - cy
+        local dirs = {}
+        for _, d in ipairs(DIRS4) do dirs[#dirs + 1] = d end
+        table.sort(dirs, function(a, b) return (a[1] * ox + a[2] * oy) > (b[1] * ox + b[2] * oy) end)
+        if growPath(c[1], c[2], br.colors, dirs) then placed = true; break end
+      end
+    end
+    if not placed then placeLoose(br.colors) end
+  end
+
+  return g
+end
+
+-- Calcula ruta entre (x1,y1) y (x2,y2). Si avoidGrid se pasa (modo Puente), busca el camino mas corto
+-- y con menos giros rodeando celdas ocupadas sin sobreescribir colores existentes!
+local function pathCells(x1, y1, x2, y2, avoidGrid)
+  if avoidGrid then
+    local dirs = {{1,0}, {-1,0}, {0,1}, {0,-1}}
+    local bestCost = {}
+    local parent = {}
+    -- Cola simple ordenada por costo (pasos * 100 + giros * 5) sobre cuadricula pequena 18x11
+    local open = {{x=x1, y=y1, dir=0, cost=0}}
+    bestCost[cellKey(x1, y1) * 10] = 0
+    local foundState = nil
+
+    while #open > 0 do
+      local bestI = 1
+      for i = 2, #open do
+        if open[i].cost < open[bestI].cost then bestI = i end
+      end
+      local cur = table.remove(open, bestI)
+      if cur.x == x2 and cur.y == y2 then
+        foundState = cur
+        break
+      end
+      for dIdx, d in ipairs(dirs) do
+        local nx, ny = cur.x + d[1], cur.y + d[2]
+        if nx >= 1 and nx <= GRID_COLS and ny >= 1 and ny <= GRID_ROWS then
+          local isEnd = (nx == x2 and ny == y2)
+          if isEnd or not avoidGrid[cellKey(nx, ny)] then
+            local turnPen = (cur.dir ~= 0 and cur.dir ~= dIdx) and 5 or 0
+            local nCost = cur.cost + 100 + turnPen
+            local sKey = cellKey(nx, ny) * 10 + dIdx
+            if not bestCost[sKey] or nCost < bestCost[sKey] then
+              bestCost[sKey] = nCost
+              parent[sKey] = {x=cur.x, y=cur.y, dir=cur.dir}
+              open[#open + 1] = {x=nx, y=ny, dir=dIdx, cost=nCost}
+            end
+          end
+        end
+      end
+    end
+
+    if foundState then
+      local rev = {}
+      local cx, cy, cd = foundState.x, foundState.y, foundState.dir
+      while true do
+        rev[#rev + 1] = {x=cx, y=cy}
+        if cx == x1 and cy == y1 then break end
+        local p = parent[cellKey(cx, cy) * 10 + cd]
+        if not p then break end
+        cx, cy, cd = p.x, p.y, p.dir
+      end
+      local pts = {}
+      for i = #rev, 1, -1 do pts[#pts + 1] = rev[i] end
+      return pts
+    end
+  end
+
+  -- Respaldo recto o en L (para Rama o si el destino esta completamente encerrado)
+  local pts = {}
+  local function pushStep(ax, ay, bx, by, skipFirst)
+    local dx, dy = bx - ax, by - ay
+    local n = math.max(math.abs(dx), math.abs(dy))
+    local startI = skipFirst and 1 or 0
+    for i = startI, n do
+      local t = (n == 0) and 0 or (i / n)
+      pts[#pts + 1] = {x=round(ax + dx * t), y=round(ay + dy * t)}
+    end
+  end
+  if x1 == x2 or y1 == y2 then
+    pushStep(x1, y1, x2, y2, false)
+  else
+    pushStep(x1, y1, x2, y1, false)
+    pushStep(x2, y1, x2, y2, true)
+  end
+  return pts
+end
+
+-- Busca una tira corta limpia de 'stepsNeeded' celdas vacias (L tonos + 1 falso duplicado)
+-- saliendo desde (x1,y1) en direccion a (tx,ty), evitando pegarse a otras rampas cuando hay espacio
+local function shortPortalPath(x1, y1, tx, ty, stepsNeeded, grid)
+  local ox, oy = tx - x1, ty - y1
+  local pref = {{1,0}, {-1,0}, {0,1}, {0,-1}}
+  table.sort(pref, function(a, b) return (a[1] * ox + a[2] * oy) > (b[1] * ox + b[2] * oy) end)
+
+  local function search(strictIsolation)
+    local bestPath = nil
+    local bestLen = 0
+    local visited = {[cellKey(x1, y1)] = true}
+    local curPath = {{x=x1, y=y1}}
+    local budget = 1500
+
+    local function validCell(nx, ny, px, py)
+      if nx < 1 or nx > GRID_COLS or ny < 1 or ny > GRID_ROWS then return false end
+      local nk = cellKey(nx, ny)
+      if grid[nk] or visited[nk] then return false end
+      if strictIsolation then
+        for _, d in ipairs(DIRS4) do
+          local ax, ay = nx + d[1], ny + d[2]
+          if not (ax == px and ay == py) then
+            local ak = cellKey(ax, ay)
+            if (ax >= 1 and ax <= GRID_COLS and ay >= 1 and ay <= GRID_ROWS) and (grid[ak] or visited[ak]) then
+              return false
+            end
+          end
+        end
+      end
+      return true
+    end
+
+    local function dfs(px, py, prevDir)
+      local depth = #curPath - 1
+      if depth > bestLen then
+        bestLen = depth
+        bestPath = {}
+        for i, p in ipairs(curPath) do bestPath[i] = {x=p.x, y=p.y} end
+      end
+      if depth >= stepsNeeded then return true end
+      budget = budget - 1
+      if budget <= 0 then return false end
+      local order = {}
+      if prevDir then order[1] = prevDir end
+      for _, d in ipairs(pref) do if d ~= prevDir then order[#order + 1] = d end end
+      for _, d in ipairs(order) do
+        local nx, ny = px + d[1], py + d[2]
+        if validCell(nx, ny, px, py) then
+          visited[cellKey(nx, ny)] = true
+          curPath[#curPath + 1] = {x=nx, y=ny}
+          if dfs(nx, ny, d) then return true end
+          curPath[#curPath] = nil
+          visited[cellKey(nx, ny)] = nil
+        end
+      end
+      return false
+    end
+
+    if dfs(x1, y1, nil) then return bestPath end
+    return (bestLen >= 2) and bestPath or nil
+  end
+
+  local isolated = search(true)
+  if isolated and (#isolated - 1) >= stepsNeeded then return isolated end
+  local relaxed = search(false)
+  if relaxed and (not isolated or #relaxed > #isolated) then return relaxed end
+  return isolated or relaxed
+end
+
+local function computeActionPreview(tool, anchor, tx, ty, invertBranchDir)
+  if not anchor then return nil end
+  local gx1, gy1 = anchor.x, anchor.y
+  if gx1 == tx and gy1 == ty then return nil end
+  local pst = state.pal
+  local startCol = pst.grid[cellKey(gx1, gy1)] or state.baseFg
+
+  local out = {}
+  if tool == "bridge" then
+    local targetCellCol = pst.grid[cellKey(tx, ty)]
+    local endCol = targetCellCol or (C.sameRgb(startCol, state.baseBg) and state.baseFg or state.baseBg)
+    local bLen = clamp(pst.bridgeLen or 3, 1, 8)
+    local pts
+    if targetCellCol then
+      -- Si el color destino esta lejos (> bLen cuadros vacios), crear puente corto de 'bLen' tonos + 1 falso duplicado!
+      local direct = pathCells(gx1, gy1, tx, ty, pst.grid)
+      local directHasObstacles = false
+      for i = 2, #direct - 1 do
+        if pst.grid[cellKey(direct[i].x, direct[i].y)] then directHasObstacles = true; break end
+      end
+      if not directHasObstacles and #direct >= 2 and (#direct - 2) <= bLen then
+        pts = direct
+      else
+        pts = shortPortalPath(gx1, gy1, tx, ty, bLen + 1, pst.grid) or direct
+      end
+    else
+      pts = pathCells(gx1, gy1, tx, ty, pst.grid)
+    end
+    if not pts or #pts < 2 then return nil end
+    for i, pt in ipairs(pts) do
+      local t = (i - 1) / (#pts - 1)
+      local c = (i == 1) and C.toRgb(startCol) or ((i == #pts) and C.toRgb(endCol) or C.lerpLab(startCol, endCol, t))
+      out[#out + 1] = {x=pt.x, y=pt.y, color=c, isPortal=(targetCellCol ~= nil and i == #pts and (pt.x ~= tx or pt.y ~= ty))}
+    end
+  elseif tool == "branch" then
+    local pts = pathCells(gx1, gy1, tx, ty, nil)
+    if #pts < 2 then return nil end
+    local dx, dy = tx - gx1, ty - gy1
+    local goLight = (math.abs(dx) >= math.abs(dy)) and (dx > 0) or (dy < 0)
+    if invertBranchDir then goLight = not goLight end
+    local n = #pts
+    for i, pt in ipairs(pts) do
+      if i == 1 then
+        out[#out + 1] = {x=pt.x, y=pt.y, color=C.toRgb(startCol)}
+      else
+        local u = ((i - 1) / (n - 1)) * (goLight and 1 or -1)
+        local col = (state.shadeMode == "Arco")
+          and C.shadeArc(startCol, u, 28, 30, 74)
+          or  C.shadeSun(startCol, u, 28, 30, 74)
+        out[#out + 1] = {x=pt.x, y=pt.y, color=col}
+      end
+    end
+  end
+  return out
+end
+
+local function makeSnap(pst)
+  return {
+    baseGrid = cloneGrid(pst.baseGrid),
+    hueOffset = pst.hueOffset,
+    satScale = pst.satScale,
+    contrast = pst.contrast,
+    bridgePct = pst.bridgePct,
+    totalColors = pst.totalColors,
+    customEdited = pst.customEdited,
+  }
+end
+
+local function applySnap(pst, snap)
+  pst.baseGrid = snap.baseGrid
+  pst.hueOffset = snap.hueOffset
+  pst.satScale = snap.satScale
+  pst.contrast = snap.contrast
+  if snap.bridgePct ~= nil then pst.bridgePct = snap.bridgePct end
+  if snap.totalColors ~= nil then pst.totalColors = snap.totalColors end
+  pst.customEdited = snap.customEdited
+  pst.anchor = nil
+  pst.lastBridge = nil
+end
+
+function P.pushUndo()
+  local pst = state.pal
+  pst.undo[#pst.undo + 1] = makeSnap(pst)
+  pst.redo = {}
+  while #pst.undo > 20 do table.remove(pst.undo, 1) end
+end
+
+function P.popUndo()
+  local pst = state.pal
+  if #pst.undo == 0 then return end
+  pst.redo[#pst.redo + 1] = makeSnap(pst)
+  while #pst.redo > 20 do table.remove(pst.redo, 1) end
+  applySnap(pst, table.remove(pst.undo))
+  P.rebuild(false)
+end
+
+function P.popRedo()
+  local pst = state.pal
+  if #pst.redo == 0 then return end
+  pst.undo[#pst.undo + 1] = makeSnap(pst)
+  while #pst.undo > 20 do table.remove(pst.undo, 1) end
+  applySnap(pst, table.remove(pst.redo))
+  P.rebuild(false)
+end
+
+function P.bakeGrading()
+  local pst = state.pal
+  if pst.hueOffset == 0 and pst.satScale == 100 and pst.contrast == 100 then return end
+  pst.baseGrid = cloneGrid(pst.grid)
+  pst.hueOffset = 0
+  pst.satScale = 100
+  pst.contrast = 100
+end
+
+function P.regenerate(saveUndo)
+  local pst = state.pal
+  if saveUndo and next(pst.baseGrid) ~= nil then P.pushUndo() end
+  pst.baseGrid = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+  pst.customEdited = false
+  pst.anchor = nil
+  pst.lastBridge = nil
+  boundsDirty = 2
+  P.rebuild(false)
+end
+
+function P.buildPalette()
+  local pst = state.pal
+  if not pst.customEdited and next(pst.baseGrid) == nil and pst.layoutMode ~= "Vacio" then
+    pst.baseGrid = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+  end
+  local grid = {}
+  local seen = {}
+  local unique = 0
+  for k, col in pairs(pst.baseGrid) do
+    local gCol = gradeColor(col, pst.hueOffset, pst.satScale, pst.contrast)
+    grid[k] = gCol
+    local rk = C.rgbKey(gCol)
+    if not seen[rk] then
+      seen[rk] = true
+      unique = unique + 1
+    end
+  end
+  pst.grid = grid
+  pst.uniqueCount = unique
+  return grid
+end
+
+function P.randomize()
+  local pst = state.pal
+  if pst.layoutMode == "Vacio" then pst.layoutMode = "Red" end
+  P.pushUndo()
+  local nextSeed = pst.seed + math.random(1, 53)
+  if nextSeed > 9000 then nextSeed = (nextSeed % 53) + 2 end
+  pst.seed = nextSeed
+  pst.hueOffset = 0
+  pst.satScale = 100
+  pst.contrast = 100
+  pst.baseGrid = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+  pst.customEdited = false
+  pst.anchor = nil
+  pst.lastBridge = nil
+  boundsDirty = 2
+  P.rebuild(false)
+end
+
+-- Azar libre (Mix): propone paletas realmente distintas en cantidad (6..34), familias, saturacion, contraste y matiz
+function P.randomizeWild()
+  local pst = state.pal
+  if pst.layoutMode == "Vacio" then pst.layoutMode = "Red" end
+  P.pushUndo()
+
+  local function rInt(lo, hi) return math.random(lo, hi) end
+  local chromIds = {"earth", "red", "gold", "green", "cyan", "blue", "violet"}
+  local archetypes = {
+    -- 1. Duotono + gris
+    function()
+      local f = {gray=(rInt(1, 100) <= 75)}
+      local a = chromIds[rInt(1, #chromIds)]
+      local b = chromIds[rInt(1, #chromIds)]
+      while b == a do b = chromIds[rInt(1, #chromIds)] end
+      f[a], f[b] = true, true
+      return rInt(8, 18), f, rInt(75, 128), rInt(82, 122), rInt(25, 85), (rInt(1, 100) <= 55) and rInt(-180, 180) or 0
+    end,
+    -- 2. Pastel suave
+    function()
+      local f = {gray=true}
+      local k = rInt(3, 5)
+      for _ = 1, k do f[chromIds[rInt(1, #chromIds)]] = true end
+      return rInt(10, 26), f, rInt(42, 76), rInt(62, 92), rInt(30, 80), (rInt(1, 100) <= 50) and rInt(-180, 180) or 0
+    end,
+    -- 3. Retro vibrante
+    function()
+      local f = {gray=(rInt(1, 100) <= 60)}
+      local k = rInt(4, 6)
+      for _ = 1, k do f[chromIds[rInt(1, #chromIds)]] = true end
+      return rInt(12, 32), f, rInt(112, 148), rInt(96, 126), rInt(40, 90), (rInt(1, 100) <= 65) and rInt(-180, 180) or 0
+    end,
+    -- 4. Bosque y tierra
+    function()
+      local f = {gray=(rInt(1, 100) <= 70), green=true, earth=true, gold=(rInt(1, 100) <= 80)}
+      if rInt(1, 100) <= 75 then f.blue = true else f.cyan = true end
+      if rInt(1, 100) <= 40 then f.red = true end
+      return rInt(14, 30), f, rInt(68, 112), rInt(84, 118), rInt(45, 85), rInt(-22, 22)
+    end,
+    -- 5. Nocturno / Fantasia fria
+    function()
+      local f = {gray=(rInt(1, 100) <= 60), blue=true, violet=true, cyan=(rInt(1, 100) <= 80)}
+      if rInt(1, 100) <= 55 then f.gold = true end
+      if rInt(1, 100) <= 35 then f.red = true end
+      return rInt(10, 28), f, rInt(82, 136), rInt(90, 125), rInt(35, 85), rInt(-35, 35)
+    end,
+    -- 6. Calido / Atardecer / Volcanico
+    function()
+      local f = {gray=(rInt(1, 100) <= 50), gold=true, red=true, earth=(rInt(1, 100) <= 75), violet=(rInt(1, 100) <= 70)}
+      return rInt(10, 26), f, rInt(80, 134), rInt(86, 122), rInt(30, 85), rInt(-28, 28)
+    end,
+    -- 7. Monocromo / Analogo compacto
+    function()
+      local f = {gray=(rInt(1, 100) <= 80)}
+      local idx = rInt(1, #chromIds)
+      f[chromIds[idx]] = true
+      if rInt(1, 100) <= 65 then f[chromIds[(idx % #chromIds) + 1]] = true end
+      return rInt(6, 16), f, rInt(60, 125), rInt(78, 120), rInt(20, 85), rInt(-180, 180)
+    end,
+    -- 8. Completa variada (hasta 34 colores)
+    function()
+      local f = {gray=(rInt(1, 100) <= 85)}
+      for _, id in ipairs(chromIds) do
+        if rInt(1, 100) <= 72 then f[id] = true end
+      end
+      return rInt(18, 34), f, rInt(58, 138), rInt(74, 122), rInt(25, 90), (rInt(1, 100) <= 55) and rInt(-180, 180) or 0
+    end,
+  }
+
+  local pick = archetypes[rInt(1, #archetypes)]
+  local nCol, fMap, sat, con, bPct, hOff = pick()
+  local anyFam = false
+  for _, fm in ipairs(FAMILIES) do
+    local v = (fMap[fm.id] == true)
+    pst.fams[fm.id] = v
+    if v then anyFam = true end
+  end
+  if not anyFam then pst.fams.blue = true; pst.fams.gold = true end
+
+  pst.totalColors = clamp(nCol, 6, 34)
+  pst.satScale    = clamp(sat, 20, 160)
+  pst.contrast    = clamp(con, 40, 130)
+  pst.bridgePct   = clamp(bPct, 0, 100)
+  pst.hueOffset   = clamp(hOff, -180, 180)
+  pst.seed        = (pst.seed or 1) + 7 + math.random(1, 199)
+  pst.baseGrid    = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+  pst.customEdited = false
+  pst.anchor      = nil
+  pst.lastBridge  = nil
+  boundsDirty     = 2
+  P.rebuild(false)
+end
+
+-- Actualiza en vivo Largo del puente; si acabas de trazar un Puente, lo redimensiona al instante sin dar Enter!
+function P.applyBridgeLen(newLen)
+  local pst = state.pal
+  local v = clamp(round(newLen or 3), 1, 8)
+  pst.bridgeLen = v
+  if pst.lastBridge and not pst.anchor then
+    local lb = pst.lastBridge
+    pst.baseGrid = cloneGrid(lb.preGrid)
+    P.buildPalette()
+    local prev = computeActionPreview("bridge", {x=lb.ax, y=lb.ay}, lb.bx, lb.by, false)
+    if prev then
+      for _, p in ipairs(prev) do
+        pst.baseGrid[cellKey(p.x, p.y)] = C.toRgb(p.color)
+      end
+      pst.customEdited = true
+    end
+    boundsDirty = 2
+    P.rebuild(false)
+  else
+    boundsDirty = 2
+    P.repaint()
+  end
+end
+
+function P.importFromSprite()
+  local spr = app.activeSprite
+  if not spr or not spr.palettes or not spr.palettes[1] then
+    app.alert("Abre un sprite primero para traer su paleta.")
+    return
+  end
+  local pal = spr.palettes[1]
+  local list, seen = {}, {}
+  local maxCells = GRID_COLS * GRID_ROWS
+  for i = 0, #pal - 1 do
+    local col = pal:getColor(i)
+    if col and col.alpha > 0 then
+      local rgb = C.toRgb(col)
+      local rk = C.rgbKey(rgb)
+      if not seen[rk] then
+        seen[rk] = true
+        list[#list + 1] = rgb
+        if #list >= maxCells then break end
+      end
+    end
+  end
+  if #list == 0 then
+    app.alert("La paleta del sprite no tiene colores visibles.")
+    return
+  end
+  local pst = state.pal
+  P.pushUndo()
+  pst.baseGrid = {}
+  local colsPerRow = (#list <= 144) and (GRID_COLS - 2) or GRID_COLS
+  local startX = (#list <= 144) and 2 or 1
+  local startY = (#list <= 144) and 2 or 1
+  for idx, col in ipairs(list) do
+    local rx = (idx - 1) % colsPerRow
+    local ry = math.floor((idx - 1) / colsPerRow)
+    local gx, gy = startX + rx, startY + ry
+    if gx <= GRID_COLS and gy <= GRID_ROWS then
+      pst.baseGrid[cellKey(gx, gy)] = col
+    end
+  end
+  pst.hueOffset = 0
+  pst.satScale = 100
+  pst.contrast = 100
+  pst.customEdited = true
+  pst.anchor = nil
+  pst.lastBridge = nil
+  boundsDirty = 2
+  P.rebuild(false)
+end
+
+function P.applyFullPalette(replaceExisting)
+  local spr = app.activeSprite
+  if not spr or not spr.palettes or not spr.palettes[1] then
+    app.alert("Abre un sprite primero para aplicar la paleta.")
+    return
+  end
+  local pst = state.pal
+  local list = {}
+  local seen = replaceExisting and {} or F.paletteLookup()
+  for y = 1, GRID_ROWS do
+    for x = 1, GRID_COLS do
+      local col = pst.grid[cellKey(x, y)]
+      if col then
+        local rk = C.rgbKey(col)
+        if not seen[rk] then
+          list[#list + 1] = C.toRgb(col)
+          seen[rk] = true
+        end
+      end
+    end
+  end
+  if #list == 0 then return end
+  app.transaction(replaceExisting and "Reemplazar paleta" or "Agregar paleta del mapa", function()
+    local pal = spr.palettes[1]
+    if replaceExisting then
+      local offset = (spr.colorMode == ColorMode.INDEXED) and 1 or 0
+      pal:resize(#list + offset)
+      if offset == 1 then pal:setColor(0, Color{r=0, g=0, b=0, a=0}) end
+      for i, col in ipairs(list) do
+        pal:setColor(i - 1 + offset, col)
+      end
+    else
+      local startIdx = #pal
+      pal:resize(startIdx + #list)
+      for i, col in ipairs(list) do
+        pal:setColor(startIdx + i - 1, col)
+      end
+    end
+  end)
+  palCache.dirty = true
+  app.refresh()
+  F.repaint()
+  P.repaint()
+end
+
+--------------------------------------------------------------------------------
+-- Ventana del Mapa de Paleta (16x16 fijo, selector de familias + total de colores + red)
+--------------------------------------------------------------------------------
+local palZones = {}
+local palLayoutKey = nil
+local palSliderDrag = nil
+local palEditState = nil
+local palHoverZone = nil
+local palHoverCell = nil
+local palErasingDrag = false
+local palErasePushedUndo = false
+local palTooltipWait = 0
+local palTooltipVisible = false
+local mainTooltipWait = 0
+local mainTooltipVisible = false
+
+function P.requiredSize()
+  local reqW = PAL_MIN_W
+  local gridTop = 80
+  local slidersTop = gridTop + GRID_H + 5
+  local reqH = slidersTop + 6 * 16 + 24
+  return reqW, reqH
+end
+
+function P.enforceLockedSize()
+  if not palDlg or closing or not palChromeW or not palChromeH then return end
+  local reqW, reqH = P.requiredSize()
+  local tw, th = reqW + palChromeW, reqH + palChromeH
+  local ok, b = pcall(function() return palDlg.bounds end)
+  if ok and b then
+    savedPalPos = {x=b.x, y=b.y}
+    if b.width ~= tw or b.height ~= th then
+      pcall(function() palDlg.bounds = Rectangle(b.x, b.y, tw, th) end)
+    end
+  end
+end
+
+function P.repaint()
+  if palDlg and not closing then palDlg:repaint() end
+end
+
+function P.rebuild(fitNow)
+  P.buildPalette()
+  palLayoutKey = nil
+  if fitNow ~= false then P.enforceLockedSize() end
+  P.repaint()
+end
+
+function P.commitEdit()
+  if not palEditState then return end
+  local es = palEditState
+  palEditState = nil
+  local v = tonumber(es.buf)
+  if v then
+    es.apply(clamp(round(v), es.min, es.max))
+    boundsDirty = 2
+  end
+  P.rebuild(false)
+end
+
+function P.ensureLayout(w, h)
+  local key = string.format("%dx%d", w, h)
+  if palLayoutKey == key then return end
+  palLayoutKey = key
+
+  palZones = {fams={}, tools={}, sliders={}}
+  -- Fila 1: [Red/Arbol/Sueltas/Vacio] [Azar] [Mix] [Gris] [<-Sprite] + estado a la derecha
+  local x = 3
+  palZones.modeBtn   = Rectangle(x, 3, 50, 16); x = x + 52
+  palZones.randBtn   = Rectangle(x, 3, 34, 16); x = x + 36
+  palZones.wildBtn   = Rectangle(x, 3, 28, 16); x = x + 30
+  palZones.grayBtn   = Rectangle(x, 3, 30, 16); x = x + 32
+  palZones.importBtn = Rectangle(x, 3, 50, 16); x = x + 52
+  palZones.hintX     = x
+
+  -- Fila 2 y 3: Selector de familias de color (Gris, Tierra, Rojo, Oro / Verde, Agua, Azul, Viol.)
+  local chipW = math.floor((PAL_MIN_W - 6 - 6) / 4)
+  for idx, fam in ipairs(FAMILIES) do
+    local col = (idx - 1) % 4
+    local row = math.floor((idx - 1) / 4)
+    local cx = 3 + col * (chipW + 2)
+    local cy = 24 + row * 17
+    palZones.fams[#palZones.fams + 1] = {
+      id=fam.id, label=fam.label,
+      rect=Rectangle(cx, cy, chipW, 15),
+    }
+  end
+
+  -- Fila 4: 4 herramientas directas sobre la red [Elegir] [Puente] [Rama] [Borrar]
+  local toolW = math.floor((PAL_MIN_W - 6 - 6) / 4)
+  for idx, td in ipairs(TOOLS) do
+    local tx = 3 + (idx - 1) * (toolW + 2)
+    palZones.tools[#palZones.tools + 1] = {
+      id=td.id, label=td.label,
+      rect=Rectangle(tx, 60, toolW, 16),
+    }
+  end
+
+  -- Cuadricula visual 18x11 de cuadros fijos 16x16 px
+  local gridTop = 80
+  palZones.gridRect = Rectangle(3, gridTop, GRID_W, GRID_H)
+
+  -- 6 barras directas: Colores (3..64), Conexion %, Largo del puente, Matiz, Satur. %, Contraste + Reset
+  local slidersTop = gridTop + GRID_H + 5
+  local sDefs = {
+    {key="totalColors", label="Colores",      min=3,    max=64},
+    {key="bridgePct",   label="Conexion %",   min=0,    max=100},
+    {key="bridgeLen",   label="Largo puente", min=1,    max=8},
+    {key="hueOffset",   label="Matiz",        min=-180, max=180},
+    {key="satScale",    label="Satur. %",     min=20,   max=160},
+    {key="contrast",    label="Contraste",    min=40,   max=130, hasReset=true},
+  }
+  local labelW, boxW, sGap, trackW = 68, 32, 3, 184
+  local resetW = 40
+  for idx, sd in ipairs(sDefs) do
+    local ry = slidersTop + (idx - 1) * 16
+    local barX = 4 + labelW
+    local tw = sd.hasReset and (trackW - resetW - 3) or trackW
+    local bx = barX + tw + sGap
+    palZones.sliders[#palZones.sliders + 1] = {
+      key=sd.key, label=sd.label, ry=ry, min=sd.min, max=sd.max,
+      barRect=Rectangle(barX, ry, tw, 14),
+      boxRect=Rectangle(bx, ry, boxW, 14),
+    }
+    if sd.hasReset then
+      palZones.resetBtn = Rectangle(bx + boxW + 3, ry, resetW, 14)
+    end
+  end
+
+  -- Botones inferiores
+  local actY = slidersTop + 6 * 16 + 3
+  local halfW = math.floor((PAL_MIN_W - 9) / 2)
+  palZones.replaceBtn = Rectangle(3, actY, halfW, 18)
+  palZones.appendBtn  = Rectangle(3 + halfW + 3, actY, PAL_MIN_W - 6 - halfW - 3, 18)
+end
+
+local function cellFromPoint(mx, my)
+  local gr = palZones.gridRect
+  if not gr then return nil, nil end
+  local rx, ry = mx - (gr.x + 1), my - (gr.y + 1)
+  if rx < 0 or ry < 0 or rx >= GRID_COLS * CELL_SZ or ry >= GRID_ROWS * CELL_SZ then
+    return nil, nil
+  end
+  return math.floor(rx / CELL_SZ) + 1, math.floor(ry / CELL_SZ) + 1
+end
+
+-- Cuadro flotante informativo compartido (con ajuste automatico de lineas para cualquier ancho de ventana)
+local TOOLTIP_INFO = {
+  mode = function(pst)
+    return "Orden: " .. pst.layoutMode .. " (clic cambia)", {
+      "Red: Anillo horizontal unido en polos oscuro y claro.",
+      "Arbol: Tronco vertical con ramas abiertas a izquierda (frios) y derecha (calidos).",
+      "Sueltas: Los mismos colores en filas separadas.",
+      "Vacio: Lienzo limpio para plantar colores o traer la paleta con <-Sprite.",
+    }
+  end,
+  rand = function()
+    return "Azar (variacion armonica)", {
+      "Genera otra variacion respetando tus familias y cantidad actual de Colores.",
+    }
+  end,
+  wild = function()
+    return "Mix (azar total, max 34)", {
+      "Propone paletas distintas cada vez: cambia Colores (6 a 34), familias, saturacion, contraste y matiz.",
+    }
+  end,
+  gray = function()
+    return "Gris (escala de valores)", {
+      "Muestra la paleta en grises para verificar jerarquia de luz y contraste.",
+    }
+  end,
+  import = function()
+    return "<-Sprite (traer paleta actual)", {
+      "Carga en la cuadricula los colores de la paleta del sprite activo para conectarlos con Puente/Rama o ajustarlos.",
+    }
+  end,
+  ["tool:pick"] = function()
+    return "Elegir (tomar o plantar color)", {
+      "Clic izq en color: enviar a Principal. Clic der: a Secundario.",
+      "Clic izq en celda vacia: plantar Principal. Boton medio: borrar.",
+    }
+  end,
+  ["tool:bridge"] = function()
+    return "Puente (conectar 2 colores)", {
+      "Clic en color A y luego en color B para unirlos.",
+      "Si estan lejos, crea 'Largo puente' tonos + 1 falso duplicado de B sin inflar el total.",
+    }
+  end,
+  ["tool:branch"] = function()
+    return "Rama (sacar rampa desde 1 color)", {
+      "Clic en color base y clic en destino. Der/Arriba = luz | Izq/Abajo = sombra.",
+      "Clic derecho en destino invierte luz/sombra.",
+    }
+  end,
+  ["tool:erase"] = function()
+    return "Borrar (vaciar celdas)", {
+      "Clic o arrastrar para borrar cuadros (Ctrl+Z deshace, Ctrl+Shift+Z rehace).",
+    }
+  end,
+  ["psl:totalColors"] = function()
+    return "Colores (3 a 64)", {
+      "Cantidad exacta de colores unicos que genera el mapa.",
+    }
+  end,
+  ["psl:bridgePct"] = function()
+    return "Conexion % (0 a 100)", {
+      "Cuanto de la paleta forma una red conectada vs. ramas sueltas (0% = independientes).",
+    }
+  end,
+  ["psl:bridgeLen"] = function()
+    return "Largo puente (1 a 8)", {
+      "Tonos intermedios al conectar colores lejanos con Puente. Cambia en vivo el ultimo puente.",
+    }
+  end,
+  ["psl:hueOffset"] = function()
+    return "Matiz (-180 a 180)", {
+      "Gira todos los colores del mapa alrededor del circulo cromatico.",
+    }
+  end,
+  ["psl:satScale"] = function()
+    return "Saturacion % (20 a 160)", {
+      "Aumenta o suaviza la intensidad de color de toda la paleta.",
+    }
+  end,
+  ["psl:contrast"] = function()
+    return "Contraste (40 a 130)", {
+      "Expande o suaviza el contraste manteniendo tus polos oscuro y claro.",
+    }
+  end,
+  reset = function()
+    return "Reset", {
+      "Restablece Conexion %, Matiz, Saturacion y Contraste.",
+    }
+  end,
+}
+
+local function wrapTooltipLines(gc, rawLines, maxW)
+  local out = {}
+  for _, line in ipairs(rawLines or {}) do
+    if gc:measureText(line).width <= maxW then
+      out[#out + 1] = line
+    else
+      local cur = ""
+      for word in line:gmatch("%S+") do
+        local cand = (cur == "") and word or (cur .. " " .. word)
+        if gc:measureText(cand).width <= maxW or cur == "" then
+          cur = cand
+        else
+          out[#out + 1] = cur
+          cur = word
+        end
+      end
+      if cur ~= "" then out[#out + 1] = cur end
+    end
+  end
+  return out
+end
+
+local function drawFloatingTooltip(gc, w, h, anchorRect, title, rawLines)
+  if not anchorRect or not title or not rawLines then return end
+  local padX, padY, lineGap = 6, 5, 2
+  local maxTextW = math.max(80, w - 8 - padX * 2)
+  local lines = wrapTooltipLines(gc, rawLines, maxTextW)
+  local tsz = gc:measureText(title)
+  local lineH = math.max(10, tsz.height)
+  local maxW = math.min(maxTextW, tsz.width)
+  for _, ln in ipairs(lines) do
+    local sz = gc:measureText(ln)
+    if sz.width > maxW then maxW = sz.width end
+  end
+  local bw = math.min(w - 8, maxW + padX * 2)
+  local bh = padY * 2 + lineH + 3 + (#lines * (lineH + lineGap)) - lineGap
+  local bx = clamp(anchorRect.x, 4, math.max(4, w - bw - 4))
+  local by = anchorRect.y + anchorRect.height + 4
+  if by + bh > h - 4 then by = math.max(4, anchorRect.y - bh - 4) end
+
+  gc.color = Color{r=12, g=12, b=15, a=255}
+  gc:fillRect(Rectangle(bx + 2, by + 2, bw, bh))
+  local box = Rectangle(bx, by, bw, bh)
+  gc.color = Color{r=25, g=28, b=36, a=255}
+  gc:fillRect(box)
+  gc.color = PAL.pinGold
+  gc:strokeRect(box)
+
+  local cy = by + padY
+  gc.color = PAL.pinGold
+  gc:fillText(title, bx + padX, cy)
+  cy = cy + lineH + 3
+  gc.color = PAL.text
+  for _, ln in ipairs(lines) do
+    gc:fillText(ln, bx + padX, cy)
+    cy = cy + lineH + lineGap
+  end
+end
+
+function P.onPaint(ev)
+  local gc = ev.context
+  local w, h = gc.width, gc.height
+  if not palChromeW and palDlg then
+    local ok, b = pcall(function() return palDlg.bounds end)
+    if ok and b and w > 0 and h > 0 then
+      palChromeW = math.max(0, b.width - w)
+      palChromeH = math.max(0, b.height - h)
+    end
+  end
+
+  P.ensureLayout(w, h)
+  local pst = state.pal
+  local palMap = F.paletteLookup()
+
+  gc.color = PAL.surface
+  gc:fillRect(Rectangle(0, 0, w, h))
+
+  -- 1. Barra superior limpia (sin boton Deshacer)
+  gc.color = PAL.bar
+  gc:fillRect(Rectangle(0, 0, w, 22))
+  drawBtn(gc, palZones.modeBtn,   pst.layoutMode, false,        palHoverZone == "mode")
+  drawBtn(gc, palZones.randBtn,   "Azar",         false,        palHoverZone == "rand")
+  drawBtn(gc, palZones.wildBtn,   "Mix",          false,        palHoverZone == "wild")
+  drawBtn(gc, palZones.grayBtn,   "Gris",         pst.grayView, palHoverZone == "gray")
+  drawBtn(gc, palZones.importBtn, "<-Sprite",     false,        palHoverZone == "import")
+
+  local hintTxt
+  if pst.anchor then
+    hintTxt = (pst.tool == "bridge") and ("Elige fin (" .. (pst.bridgeLen or 3) .. ")") or "Destino (Der:inv)"
+  elseif palHoverCell then
+    local hc = pst.grid[cellKey(palHoverCell.x, palHoverCell.y)]
+    hintTxt = hc and C.hex(hc) or "Vacio (clic=Principal)"
+  else
+    hintTxt = tostring(pst.uniqueCount or 0) .. " colores"
+  end
+  local hsz = gc:measureText(hintTxt)
+  gc.color = pst.anchor and PAL.pinGold or PAL.dim
+  gc:fillText(hintTxt, w - hsz.width - 4, 3 + math.floor((16 - hsz.height) / 2))
+
+  -- 2. Chips de seleccion de familias con muestra real de su color (clic der = solo esa familia)
+  for idx, fm in ipairs(palZones.fams) do
+    local active = pst.fams[fm.id] == true
+    local hov = (palHoverZone == ("fam:" .. fm.id))
+    local r = fm.rect
+    gc.color = active and PAL.active or (hov and PAL.hover or PAL.surface)
+    gc:fillRect(r)
+    local fdef = FAMILIES[idx]
+    local fok = fdef and FAM_ANCHORS[fdef.id]
+    local rawDot = fok and lchColor(fok.L, fok.C, fok.h) or Color{r=150,g=154,b=162,a=255}
+    local dotCol = gradeColor(rawDot, pst.hueOffset, pst.satScale, 100)
+    gc.color = pst.grayView and C.toGray(dotCol) or dotCol
+    gc:fillRect(Rectangle(r.x + 2, r.y + 2, 6, r.height - 4))
+    gc.color = PAL.line
+    gc:strokeRect(Rectangle(r.x + 2, r.y + 2, 6, r.height - 4))
+    gc.color = active and PAL.text or PAL.line
+    gc:strokeRect(r)
+    local tsz = gc:measureText(fm.label)
+    gc.color = active and PAL.text or PAL.dim
+    gc:fillText(fm.label, r.x + 11, r.y + math.floor((r.height - tsz.height) / 2))
+  end
+
+  -- 3. Barra de herramientas directas
+  for _, tl in ipairs(palZones.tools) do
+    local isAct = (pst.tool == tl.id)
+    local actCol = (tl.id == "bridge" or tl.id == "branch") and PAL.bridgeOn or PAL.active
+    drawBtn(gc, tl.rect, tl.label, isAct, palHoverZone == ("tool:" .. tl.id), actCol)
+  end
+
+  -- 4. Cuadricula visual de red de paleta (fondo gris neutro)
+  local gr = palZones.gridRect
+  gc.color = Color{r=118, g=118, b=118, a=255}
+  gc:fillRect(gr)
+  gc.color = Color{r=106, g=106, b=106, a=255}
+  for gx = 1, GRID_COLS - 1 do
+    gc:fillRect(Rectangle(gr.x + 1 + gx * CELL_SZ, gr.y + 1, 1, GRID_ROWS * CELL_SZ))
+  end
+  for gy = 1, GRID_ROWS - 1 do
+    gc:fillRect(Rectangle(gr.x + 1, gr.y + 1 + gy * CELL_SZ, GRID_COLS * CELL_SZ, 1))
+  end
+
+  -- Contar duplicados en la cuadricula (falsos duplicados de puentes) para marcarlos y enlazarlos al pasar el cursor
+  local gridCounts = {}
+  for _, col in pairs(pst.grid) do
+    local rk = C.rgbKey(col)
+    gridCounts[rk] = (gridCounts[rk] or 0) + 1
+  end
+  local hovDupKey = nil
+  if palHoverCell then
+    local hc = pst.grid[cellKey(palHoverCell.x, palHoverCell.y)]
+    if hc then
+      local hk = C.rgbKey(hc)
+      if (gridCounts[hk] or 0) >= 2 or (pst.anchor and pst.tool == "bridge") then
+        hovDupKey = hk
+      end
+    end
+  end
+
+  local dupRects = {}
+  for gy = 1, GRID_ROWS do
+    for gx = 1, GRID_COLS do
+      local col = pst.grid[cellKey(gx, gy)]
+      if col then
+        local rk = C.rgbKey(col)
+        local cx = gr.x + 1 + (gx - 1) * CELL_SZ
+        local cy = gr.y + 1 + (gy - 1) * CELL_SZ
+        local cRect = Rectangle(cx, cy, CELL_SZ, CELL_SZ)
+        gc.color = pst.grayView and C.toGray(col) or col
+        gc:fillRect(cRect)
+        local ink = (C.luma(col) > 140) and PAL.markDark or PAL.markLight
+        -- Marca superior-izquierda si es un falso duplicado (conector a distancia)
+        if (gridCounts[rk] or 0) >= 2 then
+          gc.color = ink
+          gc:strokeRect(Rectangle(cx + 1, cy + 1, 4, 4))
+        end
+        if palMap[rk] then
+          gc.color = ink
+          gc:fillRect(Rectangle(cx + CELL_SZ - 3, cy + CELL_SZ - 3, 2, 2))
+        end
+        if hovDupKey and rk == hovDupKey then
+          dupRects[#dupRects + 1] = cRect
+        end
+      end
+    end
+  end
+
+  for _, dr in ipairs(dupRects) do
+    gc.color = PAL.pinGold
+    gc:strokeRect(dr)
+    gc:strokeRect(Rectangle(dr.x + 1, dr.y + 1, CELL_SZ - 2, CELL_SZ - 2))
+  end
+
+  -- Vista previa fantasma al crear Puente o Rama
+  if pst.anchor and palHoverCell and (pst.tool == "bridge" or pst.tool == "branch") then
+    local prev = computeActionPreview(pst.tool, pst.anchor, palHoverCell.x, palHoverCell.y, false)
+    if prev then
+      for _, p in ipairs(prev) do
+        local cx = gr.x + 1 + (p.x - 1) * CELL_SZ
+        local cy = gr.y + 1 + (p.y - 1) * CELL_SZ
+        gc.color = pst.grayView and C.toGray(p.color) or p.color
+        gc:fillRect(Rectangle(cx + 2, cy + 2, CELL_SZ - 4, CELL_SZ - 4))
+        gc.color = PAL.pinGold
+        gc:strokeRect(Rectangle(cx, cy, CELL_SZ, CELL_SZ))
+      end
+    end
+  end
+
+  if pst.anchor then
+    local ax = gr.x + 1 + (pst.anchor.x - 1) * CELL_SZ
+    local ay = gr.y + 1 + (pst.anchor.y - 1) * CELL_SZ
+    gc.color = PAL.pinGold
+    gc:strokeRect(Rectangle(ax, ay, CELL_SZ, CELL_SZ))
+    gc:strokeRect(Rectangle(ax + 1, ay + 1, CELL_SZ - 2, CELL_SZ - 2))
+  end
+  if palHoverCell then
+    local hx = gr.x + 1 + (palHoverCell.x - 1) * CELL_SZ
+    local hy = gr.y + 1 + (palHoverCell.y - 1) * CELL_SZ
+    gc.color = PAL.text
+    gc:strokeRect(Rectangle(hx, hy, CELL_SZ, CELL_SZ))
+  end
+
+  gc.color = PAL.line
+  gc:strokeRect(gr)
+
+  -- Guia visual cuando el mapa esta vacio (modo Vacio o todo borrado)
+  if (pst.uniqueCount or 0) == 0 and not pst.anchor then
+    local emptyLines = {
+      "Lienzo vacio - arma tu mapa:",
+      "Clic izq (Elegir): plantar Principal",
+      "o pulsa '<-Sprite' para traer tu paleta",
+    }
+    local lineStep = 16
+    local boxW = gr.width - 20
+    local boxH = 12 + (#emptyLines * lineStep)
+    local bx = gr.x + math.floor((gr.width - boxW) / 2)
+    local by = gr.y + math.floor((gr.height - boxH) / 2)
+    gc.color = Color{r=32, g=34, b=40, a=225}
+    gc:fillRect(Rectangle(bx, by, boxW, boxH))
+    gc.color = PAL.line
+    gc:strokeRect(Rectangle(bx, by, boxW, boxH))
+    for idx, ln in ipairs(emptyLines) do
+      local sz = gc:measureText(ln)
+      local ty = by + 7 + (idx - 1) * lineStep
+      gc.color = (idx == 1) and PAL.pinGold or PAL.text
+      gc:fillText(ln, bx + math.floor((boxW - sz.width) / 2), ty)
+    end
+  end
+
+  -- 5. Los 4 controles directos + Reset
+  for _, sl in ipairs(palZones.sliders) do
+    local val = pst[sl.key] or 0
+    local lsz = gc:measureText(sl.label)
+    gc.color = PAL.dim
+    gc:fillText(sl.label, 5, sl.ry + math.floor((14 - lsz.height) / 2))
+
+    gc.color = PAL.surface
+    gc:fillRect(sl.barRect)
+    if sl.min < 0 then
+      local zeroX = sl.barRect.x + math.floor(sl.barRect.width / 2)
+      local t = clamp((val - sl.min) / (sl.max - sl.min), 0, 1)
+      local vx = sl.barRect.x + 1 + round((sl.barRect.width - 2) * t)
+      local x1, x2 = math.min(zeroX, vx), math.max(zeroX, vx)
+      if x2 > x1 then
+        gc.color = (palSliderDrag and palSliderDrag.key == sl.key) and PAL.active or PAL.button
+        gc:fillRect(Rectangle(x1, sl.barRect.y + 1, x2 - x1, sl.barRect.height - 2))
+      end
+      gc.color = PAL.dim
+      gc:fillRect(Rectangle(zeroX, sl.barRect.y + 1, 1, sl.barRect.height - 2))
+    else
+      local t = clamp((val - sl.min) / math.max(1, sl.max - sl.min), 0, 1)
+      local fillW = round((sl.barRect.width - 2) * t)
+      if fillW > 0 then
+        gc.color = (palSliderDrag and palSliderDrag.key == sl.key) and PAL.active or PAL.button
+        gc:fillRect(Rectangle(sl.barRect.x + 1, sl.barRect.y + 1, fillW, sl.barRect.height - 2))
+      end
+    end
+    gc.color = PAL.line
+    gc:strokeRect(sl.barRect)
+
+    local isEd = palEditState and palEditState.key == sl.key
+    gc.color = PAL.input
+    gc:fillRect(sl.boxRect)
+    gc.color = isEd and PAL.active or PAL.line
+    gc:strokeRect(sl.boxRect)
+    local txt = isEd and (palEditState.buf .. "|") or tostring(val)
+    local tsz = gc:measureText(txt)
+    gc.color = PAL.text
+    gc:fillText(txt, sl.boxRect.x + math.max(2, math.floor((sl.boxRect.width - tsz.width) / 2)),
+      sl.ry + math.floor((14 - tsz.height) / 2))
+  end
+  if palZones.resetBtn then
+    drawBtn(gc, palZones.resetBtn, "Reset", false, palHoverZone == "reset")
+  end
+
+  -- 6. Acciones sobre la paleta del sprite
+  local uCnt = (pst.uniqueCount and pst.uniqueCount > 0) and (" (" .. pst.uniqueCount .. ")") or ""
+  drawBtn(gc, palZones.replaceBtn, "Reemplazar" .. uCnt, false, palHoverZone == "replace")
+  drawBtn(gc, palZones.appendBtn,  "+ Agregar" .. uCnt,  false, palHoverZone == "append")
+
+  -- 7. Cuadro flotante descriptivo (aparece solo tras mantener el cursor encima un momento)
+  if palTooltipVisible and palHoverZone and not palSliderDrag then
+    local fn = TOOLTIP_INFO[palHoverZone]
+    if fn then
+      local anchorR = nil
+      if palHoverZone == "mode" then anchorR = palZones.modeBtn
+      elseif palHoverZone == "rand" then anchorR = palZones.randBtn
+      elseif palHoverZone == "wild" then anchorR = palZones.wildBtn
+      elseif palHoverZone == "gray" then anchorR = palZones.grayBtn
+      elseif palHoverZone == "import" then anchorR = palZones.importBtn
+      elseif palHoverZone == "reset" then anchorR = palZones.resetBtn
+      elseif palHoverZone:sub(1, 5) == "tool:" then
+        for _, tl in ipairs(palZones.tools) do
+          if palHoverZone == ("tool:" .. tl.id) then anchorR = tl.rect; break end
+        end
+      elseif palHoverZone:sub(1, 4) == "psl:" then
+        local sk = palHoverZone:sub(5)
+        for _, sl in ipairs(palZones.sliders) do
+          if sl.key == sk then anchorR = Rectangle(4, sl.ry, w - 8, 14); break end
+        end
+      end
+      local title, lines = fn(pst)
+      drawFloatingTooltip(gc, w, h, anchorR, title, lines)
+    end
+  end
+end
+
+local function palSliderValFromX(sl, mx)
+  local t = clamp((mx - sl.barRect.x) / math.max(1, sl.barRect.width), 0, 1)
+  return round(sl.min + t * (sl.max - sl.min))
+end
+
+function P.onMouseDown(ev)
+  local pst = state.pal
+  palTooltipVisible = false
+  palTooltipWait = 0
+  if palEditState then
+    local keep = false
+    for _, sl in ipairs(palZones.sliders or {}) do
+      if sl.key == palEditState.key and contains(ev.x, ev.y, sl.boxRect) then keep = true; break end
+    end
+    if not keep then P.commitEdit() end
+  end
+
+  if contains(ev.x, ev.y, palZones.modeBtn) then
+    local idx = 1
+    for i, nm in ipairs(LAYOUT_MODES) do if nm == pst.layoutMode then idx = i; break end end
+    pst.layoutMode = LAYOUT_MODES[(idx % #LAYOUT_MODES) + 1]
+    P.regenerate(true)
+    return
+  elseif contains(ev.x, ev.y, palZones.randBtn) then
+    P.randomize()
+    return
+  elseif palZones.wildBtn and contains(ev.x, ev.y, palZones.wildBtn) then
+    P.randomizeWild()
+    return
+  elseif contains(ev.x, ev.y, palZones.grayBtn) then
+    pst.grayView = not pst.grayView
+    P.repaint()
+    return
+  elseif palZones.importBtn and contains(ev.x, ev.y, palZones.importBtn) then
+    P.importFromSprite()
+    return
+  elseif palZones.resetBtn and contains(ev.x, ev.y, palZones.resetBtn) then
+    if pst.hueOffset ~= 0 or pst.satScale ~= 100 or pst.contrast ~= 100 or pst.bridgePct ~= 65 then
+      P.pushUndo()
+      local needRegen = (pst.bridgePct ~= 65)
+      pst.bridgePct = 65
+      pst.hueOffset = 0
+      pst.satScale = 100
+      pst.contrast = 100
+      boundsDirty = 2
+      if needRegen and not pst.customEdited then P.regenerate(false) else P.rebuild(false) end
+    end
+    return
+  elseif contains(ev.x, ev.y, palZones.replaceBtn) then
+    P.applyFullPalette(true)
+    return
+  elseif contains(ev.x, ev.y, palZones.appendBtn) then
+    P.applyFullPalette(false)
+    return
+  end
+
+  for _, fm in ipairs(palZones.fams or {}) do
+    if contains(ev.x, ev.y, fm.rect) then
+      if ev.button == MouseButton.RIGHT then
+        -- Clic derecho: aislar SOLO esta familia (si ya era la unica, restaurar seleccion por defecto)
+        local onlyThis = (pst.fams[fm.id] == true)
+        if onlyThis then
+          for k, v in pairs(pst.fams) do
+            if k ~= fm.id and v then onlyThis = false; break end
+          end
+        end
+        if onlyThis then
+          for k, defV in pairs(DEFAULT_FAMS) do pst.fams[k] = defV end
+        else
+          for k, _ in pairs(pst.fams) do pst.fams[k] = (k == fm.id) end
+        end
+      else
+        pst.fams[fm.id] = not pst.fams[fm.id]
+        local any = false
+        for _, v in pairs(pst.fams) do if v then any = true; break end end
+        if not any then pst.fams[fm.id] = true end
+      end
+      -- Si Matiz estaba rotado lejos (>35 grados), restaurar a 0 para que Rojo siga siendo Rojo al elegir familias
+      if math.abs(pst.hueOffset) > 35 then pst.hueOffset = 0 end
+      if pst.layoutMode == "Vacio" then pst.layoutMode = "Red" end
+      P.regenerate(true)
+      return
+    end
+  end
+
+  for _, tl in ipairs(palZones.tools or {}) do
+    if contains(ev.x, ev.y, tl.rect) then
+      pst.tool = tl.id
+      pst.anchor = nil
+      P.repaint()
+      return
+    end
+  end
+
+  -- Interaccion directa sobre la cuadricula 18x11
+  local gx, gy = cellFromPoint(ev.x, ev.y)
+  if gx and gy then
+    local ck = cellKey(gx, gy)
+    local curCol = pst.grid[ck]
+
+    if pst.tool == "erase" or ev.button == MouseButton.MIDDLE or (ev.button == MouseButton.RIGHT and ev.shiftKey) then
+      pst.lastBridge = nil
+      palErasingDrag = true
+      palErasePushedUndo = false
+      if curCol then
+        P.pushUndo()
+        palErasePushedUndo = true
+        pst.baseGrid[ck] = nil
+        pst.customEdited = true
+        pst.anchor = nil
+        P.rebuild(false)
+      end
+      return
+    elseif pst.tool == "pick" then
+      if curCol then
+        if ev.button == MouseButton.RIGHT then
+          F.applyNewBase(curCol, 2)
+        else
+          F.applyNewBase(curCol, 1)
+        end
+      elseif ev.button == MouseButton.LEFT then
+        P.pushUndo()
+        P.bakeGrading()
+        pst.lastBridge = nil
+        pst.baseGrid[ck] = C.toRgb(state.baseFg)
+        pst.customEdited = true
+        P.rebuild(false)
+      end
+      return
+    elseif pst.tool == "bridge" or pst.tool == "branch" then
+      if not pst.anchor then
+        if ev.button == MouseButton.RIGHT then return end
+        pst.lastBridge = nil
+        if not curCol then
+          P.pushUndo()
+          P.bakeGrading()
+          pst.baseGrid[ck] = C.toRgb(state.baseFg)
+          pst.customEdited = true
+          P.buildPalette()
+        end
+        pst.anchor = {x=gx, y=gy}
+        P.repaint()
+      else
+        if gx == pst.anchor.x and gy == pst.anchor.y then
+          pst.anchor = nil
+          P.repaint()
+          return
+        end
+        if pst.tool == "bridge" and ev.button == MouseButton.RIGHT then
+          pst.anchor = nil
+          P.repaint()
+          return
+        end
+        local invertDir = (pst.tool == "branch" and ev.button == MouseButton.RIGHT)
+        local prev = computeActionPreview(pst.tool, pst.anchor, gx, gy, invertDir)
+        if prev then
+          P.pushUndo()
+          P.bakeGrading()
+          local preSnap = (pst.tool == "bridge") and cloneGrid(pst.baseGrid) or nil
+          for _, p in ipairs(prev) do
+            pst.baseGrid[cellKey(p.x, p.y)] = C.toRgb(p.color)
+          end
+          pst.customEdited = true
+          if pst.tool == "bridge" then
+            pst.lastBridge = {ax=pst.anchor.x, ay=pst.anchor.y, bx=gx, by=gy, preGrid=preSnap}
+          else
+            pst.lastBridge = nil
+          end
+        end
+        pst.anchor = nil
+        P.rebuild(false)
+      end
+      return
+    end
+  end
+
+  local function applyPalSliderLive(key, val)
+    if key == "bridgeLen" then
+      P.applyBridgeLen(val)
+    elseif key == "totalColors" or key == "bridgePct" then
+      pst[key] = val
+      if pst.layoutMode == "Vacio" then pst.layoutMode = "Red" end
+      P.regenerate(false)
+    else
+      pst[key] = val
+      boundsDirty = 2
+      P.rebuild(false)
+    end
+  end
+
+  for _, sl in ipairs(palZones.sliders or {}) do
+    if contains(ev.x, ev.y, sl.barRect) then
+      palSliderDrag = sl
+      applyPalSliderLive(sl.key, palSliderValFromX(sl, ev.x))
+      return
+    elseif contains(ev.x, ev.y, sl.boxRect) then
+      palEditState = {
+        key=sl.key, buf=tostring(pst[sl.key] or 0), replace=true,
+        min=sl.min, max=sl.max, orig=pst[sl.key],
+        apply=function(v) applyPalSliderLive(sl.key, v) end,
+      }
+      P.repaint()
+      return
+    end
+  end
+end
+
+function P.onMouseMove(ev)
+  if palSliderDrag then
+    local nextV = palSliderValFromX(palSliderDrag, ev.x)
+    if nextV ~= state.pal[palSliderDrag.key] then
+      if palSliderDrag.key == "bridgeLen" then
+        P.applyBridgeLen(nextV)
+      elseif palSliderDrag.key == "totalColors" or palSliderDrag.key == "bridgePct" then
+        state.pal[palSliderDrag.key] = nextV
+        if state.pal.layoutMode == "Vacio" then state.pal.layoutMode = "Red" end
+        P.regenerate(false)
+      else
+        state.pal[palSliderDrag.key] = nextV
+        boundsDirty = 2
+        P.rebuild(false)
+      end
+    end
+    return
+  end
+
+  local gx, gy = cellFromPoint(ev.x, ev.y)
+  if palErasingDrag and gx and gy then
+    local ck = cellKey(gx, gy)
+    if state.pal.baseGrid[ck] then
+      if not palErasePushedUndo then
+        P.pushUndo()
+        palErasePushedUndo = true
+      end
+      state.pal.baseGrid[ck] = nil
+      state.pal.customEdited = true
+      P.rebuild(false)
+    end
+  end
+
+  local cellChanged = false
+  if gx and gy then
+    if not palHoverCell or palHoverCell.x ~= gx or palHoverCell.y ~= gy then
+      palHoverCell = {x=gx, y=gy}
+      cellChanged = true
+    end
+  elseif palHoverCell then
+    palHoverCell = nil
+    cellChanged = true
+  end
+
+  local hz = nil
+  if contains(ev.x, ev.y, palZones.modeBtn) then hz = "mode"
+  elseif contains(ev.x, ev.y, palZones.randBtn) then hz = "rand"
+  elseif palZones.wildBtn and contains(ev.x, ev.y, palZones.wildBtn) then hz = "wild"
+  elseif contains(ev.x, ev.y, palZones.grayBtn) then hz = "gray"
+  elseif palZones.importBtn and contains(ev.x, ev.y, palZones.importBtn) then hz = "import"
+  elseif palZones.resetBtn and contains(ev.x, ev.y, palZones.resetBtn) then hz = "reset"
+  elseif contains(ev.x, ev.y, palZones.replaceBtn) then hz = "replace"
+  elseif contains(ev.x, ev.y, palZones.appendBtn) then hz = "append"
+  end
+  if not hz then
+    for _, fm in ipairs(palZones.fams or {}) do
+      if contains(ev.x, ev.y, fm.rect) then hz = "fam:" .. fm.id; break end
+    end
+  end
+  if not hz then
+    for _, tl in ipairs(palZones.tools or {}) do
+      if contains(ev.x, ev.y, tl.rect) then hz = "tool:" .. tl.id; break end
+    end
+  end
+  if not hz then
+    for _, sl in ipairs(palZones.sliders or {}) do
+      if ev.y >= sl.ry and ev.y < sl.ry + 15 and ev.x >= 4 and ev.x < sl.barRect.x then
+        hz = "psl:" .. sl.key
+        break
+      end
+    end
+  end
+
+  if hz ~= palHoverZone or cellChanged then
+    if hz ~= palHoverZone then
+      palTooltipVisible = false
+      palTooltipWait = (hz and TOOLTIP_INFO[hz]) and 4 or 0 -- ~0.7s de espera antes de mostrar
+    end
+    palHoverZone = hz
+    P.repaint()
+  end
+end
+
+function P.onMouseUp()
+  palErasingDrag = false
+  palErasePushedUndo = false
+  if palSliderDrag then
+    palSliderDrag = nil
+    P.enforceLockedSize()
+  end
+end
+
+function P.onWheel(ev)
+  local d = ev.deltaY or 0
+  if d == 0 then return end
+  local dir = (d < 0) and 1 or -1
+  local pst = state.pal
+  -- Rueda mientras se apunta un Puente ajusta el largo del puente en vivo
+  if pst.tool == "bridge" and pst.anchor and contains(ev.x, ev.y, palZones.gridRect) then
+    P.applyBridgeLen((pst.bridgeLen or 3) + dir)
+    return
+  end
+  for _, sl in ipairs(palZones.sliders or {}) do
+    if contains(ev.x, ev.y, sl.barRect) or contains(ev.x, ev.y, sl.boxRect) then
+      if palEditState then P.commitEdit() end
+      local step = (sl.key == "bridgeLen" or sl.key == "totalColors") and 1 or (ev.shiftKey and 1 or 5)
+      local nv = clamp((pst[sl.key] or 0) + dir * step, sl.min, sl.max)
+      if sl.key == "bridgeLen" then
+        P.applyBridgeLen(nv)
+      elseif sl.key == "totalColors" or sl.key == "bridgePct" then
+        pst[sl.key] = nv
+        if pst.layoutMode == "Vacio" then pst.layoutMode = "Red" end
+        P.regenerate(false)
+      else
+        pst[sl.key] = nv
+        boundsDirty = 2
+        P.rebuild(false)
+      end
+      return
+    end
+  end
+end
+
+function P.onKeyDown(ev)
+  if palEditState then
+    local function tryLiveApply()
+      local v = tonumber(palEditState.buf)
+      if v and v >= palEditState.min and v <= palEditState.max then
+        palEditState.apply(round(v))
+      else
+        P.repaint()
+      end
+    end
+    if ev.code == "Enter" or ev.code == "NumpadEnter" then
+      P.commitEdit()
+    elseif ev.code == "Escape" then
+      local es = palEditState
+      palEditState = nil
+      if es.orig ~= nil then es.apply(es.orig) else P.repaint() end
+    elseif ev.code == "Backspace" then
+      if palEditState.replace then palEditState.buf = "" else palEditState.buf = palEditState.buf:sub(1, -2) end
+      palEditState.replace = false
+      tryLiveApply()
+    elseif (ev.code == "Minus" or ev.code == "NumpadSubtract" or ev.key == "-") and palEditState.min < 0 then
+      if palEditState.replace or palEditState.buf == "" then
+        palEditState.buf = "-"
+        palEditState.replace = false
+      elseif palEditState.buf:sub(1, 1) == "-" then
+        palEditState.buf = palEditState.buf:sub(2)
+      else
+        palEditState.buf = "-" .. palEditState.buf
+      end
+      tryLiveApply()
+    else
+      local digit = ev.code and (ev.code:match("^Digit(%d)$") or ev.code:match("^Numpad(%d)$"))
+      if not digit and type(ev.key) == "string" and ev.key:match("^%d$") then digit = ev.key end
+      if digit then
+        if palEditState.replace then
+          palEditState.buf = digit
+          palEditState.replace = false
+        elseif #palEditState.buf < 4 then
+          palEditState.buf = palEditState.buf .. digit
+        end
+        tryLiveApply()
+      else
+        return
+      end
+    end
+    pcall(function() ev:stopPropagation() end)
+    return
+  end
+
+  if ev.code == "Escape" and state.pal.anchor then
+    state.pal.anchor = nil
+    P.repaint()
+    pcall(function() ev:stopPropagation() end)
+  elseif ev.ctrlKey and (ev.code == "KeyZ" or ev.key == "z" or ev.key == "Z" or ev.key == "\26") then
+    if ev.shiftKey then P.popRedo() else P.popUndo() end
+    pcall(function() ev:stopPropagation() end)
+  elseif ev.ctrlKey and (ev.code == "KeyY" or ev.key == "y" or ev.key == "Y" or ev.key == "\25") then
+    P.popRedo()
+    pcall(function() ev:stopPropagation() end)
+  end
+end
+
+function P.closeWindow()
+  if not palDlg then return end
+  if palEditState then P.commitEdit() end
+  pcall(function()
+    local b = palDlg.bounds
+    if b then savedPalPos = {x=b.x, y=b.y} end
+  end)
+  local d = palDlg
+  palDlg = nil
+  pcall(function() d:close() end)
+  F.repaint()
+end
+
+function P.toggleWindow()
+  if palDlg then
+    P.closeWindow()
+    return
+  end
+  P.buildPalette()
+  palLayoutKey = nil
+  palChromeW, palChromeH = nil, nil
+
+  local reqW, reqH = P.requiredSize()
+  local sub
+  sub = Dialog{
+    title="Mapa de Paleta",
+    onclose=function()
+      if palDlg == sub then
+        pcall(function()
+          local b = sub.bounds
+          if b then savedPalPos = {x=b.x, y=b.y} end
+        end)
+        palDlg = nil
+        boundsDirty = 2
+        F.repaint()
+      end
+    end,
+  }
+  sub:canvas{
+    id="palCanvas",
+    width=reqW,
+    height=reqH,
+    hexpand=true, vexpand=true, focus=true,
+    onpaint=P.onPaint,
+    onmousedown=P.onMouseDown,
+    onmousemove=P.onMouseMove,
+    onmouseup=P.onMouseUp,
+    onwheel=P.onWheel,
+    onkeydown=P.onKeyDown,
+    onmouseleave=function()
+      palSliderDrag = nil
+      palErasingDrag = false
+      palTooltipVisible = false
+      palTooltipWait = 0
+      if palHoverZone or palHoverCell then
+        palHoverZone, palHoverCell = nil, nil
+        P.repaint()
+      end
+    end,
+  }
+  palDlg = sub
+  sub:show{wait=false, autoscrollbars=false}
+  pcall(function()
+    local b = sub.bounds
+    if b then
+      palChromeW = math.max(0, b.width - reqW)
+      palChromeH = math.max(0, b.height - reqH)
+      local px, py
+      if savedPalPos then
+        px, py = savedPalPos.x, savedPalPos.y
+      elseif dlg then
+        local okM, mb = pcall(function() return dlg.bounds end)
+        px = (okM and mb) and (mb.x + mb.width + 8) or (b.x + 40)
+        py = (okM and mb) and mb.y or b.y
+      else
+        px, py = b.x, b.y
+      end
+      savedPalPos = {x=px, y=py}
+      sub.bounds = Rectangle(px, py, reqW + palChromeW, reqH + palChromeH)
+    end
+  end)
+  F.repaint()
+end
+
+--------------------------------------------------------------------------------
+-- Ventana principal: Rampas de Color (F)
+--------------------------------------------------------------------------------
+function F.requiredContentSize()
+  local maxSwatches = math.max(state.swatchCount, state.bridgeSteps + 2)
+  local stripsRight = STRIP_X + (maxSwatches * SWATCH_W) + 2 + 3 + PLUS_W + 4
+  local reqW = math.max(MIN_HEADER_W, stripsRight)
+  local reqH = MIN_COMPACT_H + (state.showSettings and 62 or 0)
+  return reqW, reqH
+end
+
+function F.enforceLockedWindowSize()
+  if not dlg or closing or not chromeW or not chromeH then return end
+  local reqW, reqH = F.requiredContentSize()
+  local targetW = reqW + chromeW
+  local targetH = reqH + chromeH
+  local ok, b = pcall(function() return dlg.bounds end)
+  if ok and b then
+    savedPos = {x=b.x, y=b.y}
+    if b.width ~= targetW or b.height ~= targetH then
+      pcall(function() dlg.bounds = Rectangle(b.x, b.y, targetW, targetH) end)
+    end
+  end
+end
+
+function F.pushHistory(col)
+  if not col then return end
+  local rgb = C.toRgb(col)
+  local k = C.rgbKey(rgb)
+  for _, p in ipairs(state.pinned) do
+    if C.rgbKey(p) == k then return end
+  end
+  for i = #state.history, 1, -1 do
+    if C.rgbKey(state.history[i]) == k then table.remove(state.history, i) end
+  end
+  table.insert(state.history, 1, rgb)
+  while #state.history > MAX_CHIPS do table.remove(state.history) end
+end
+
+function F.togglePin(col)
+  if not col then return end
+  local rgb = C.toRgb(col)
+  local k = C.rgbKey(rgb)
+  for i, p in ipairs(state.pinned) do
+    if C.rgbKey(p) == k then
+      table.remove(state.pinned, i)
+      table.insert(state.history, 1, rgb)
+      boundsDirty = 2
+      layoutKey = nil
+      F.repaint()
+      return
+    end
+  end
+  if #state.pinned >= 8 then
+    local unpinned = table.remove(state.pinned)
+    table.insert(state.history, 1, unpinned)
+  end
+  for i = #state.history, 1, -1 do
+    if C.rgbKey(state.history[i]) == k then table.remove(state.history, i) end
+  end
+  table.insert(state.pinned, 1, rgb)
+  boundsDirty = 2
+  layoutKey = nil
+  F.repaint()
+end
+
+F.pushHistory(state.baseBg)
+F.pushHistory(state.baseFg)
+state.ramps = C.buildRamps(state)
+
+function F.repaint()
+  if dlg and not closing then dlg:repaint() end
+end
+
+function F.rebuild(fitNow)
+  state.ramps = C.buildRamps(state)
+  layoutKey = nil
+  if fitNow ~= false then F.enforceLockedWindowSize() end
+  F.repaint()
+end
+
+function F.watchActiveSprite()
+  local spr = app.activeSprite
+  if spr == watchedSprite then return end
+  if spriteListener and watchedSprite then
+    pcall(function() watchedSprite.events:off(spriteListener) end)
+  end
+  spriteListener = nil
+  watchedSprite = spr
+  palCache.dirty = true
+  if spr then
+    pcall(function()
+      spriteListener = spr.events:on("change", function() palCache.dirty = true end)
+    end)
+  end
+end
+
+function F.paletteLookup()
+  local spr = app.activeSprite
+  if spr ~= palCache.sprite then
+    palCache.sprite = spr
+    palCache.dirty = true
+  end
+  if not palCache.dirty then return palCache.map end
+  local map = {}
+  if spr and spr.palettes and spr.palettes[1] then
+    local pal = spr.palettes[1]
+    for i = 0, #pal - 1 do
+      local c = pal:getColor(i)
+      if c then map[C.rgbKey(c)] = true end
+    end
+  end
+  palCache.map = map
+  palCache.dirty = false
+  return map
+end
+
+function F.savePrefs()
+  if dlg and not closing then
+    pcall(function()
+      local b = dlg.bounds
+      if b then savedPos = {x=b.x, y=b.y} end
+    end)
+  end
+  if palDlg and not closing then
+    pcall(function()
+      local pb = palDlg.bounds
+      if pb then savedPalPos = {x=pb.x, y=pb.y} end
+    end)
+  end
+  local pst = state.pal
+  local prefs = allPrefs()
+  local palEntry = {
+    palVer=4, layoutMode=pst.layoutMode, totalColors=pst.totalColors, bridgePct=pst.bridgePct,
+    bridgeLen=pst.bridgeLen,
+    hueOffset=pst.hueOffset, satScale=pst.satScale, contrast=pst.contrast,
+    seed=pst.seed, fams=pst.fams,
+  }
+  if savedPalPos then palEntry.x, palEntry.y = savedPalPos.x, savedPalPos.y end
+
+  local entry = {
+    activeSlot=state.activeSlot, autoPick=state.autoPick, showSettings=state.showSettings,
+    shadeMode=state.shadeMode, hueMode=state.hueMode, bridgeMode=state.bridgeMode,
+    swatchCount=state.swatchCount, bridgeSteps=state.bridgeSteps,
+    hueShift=state.hueShift, satShift=state.satShift, lightShift=state.lightShift,
+    pinned=serializeColors(state.pinned), history=serializeColors(state.history),
+    pal=palEntry,
+  }
+  if savedPos then entry.x, entry.y = savedPos.x, savedPos.y end
+  prefs[PREF_KEY] = entry
+  pcall(function()
+    local path = app.fs.joinPath(app.fs.userConfigPath, "paperdoll_windows.json")
+    if json and json.encode then
+      local file = io.open(path, "w")
+      if file then file:write(json.encode(prefs)); file:close() end
+    end
+  end)
+end
+
+function F.addRampToPalette(colors, allowDuplicates)
+  local spr = app.activeSprite
+  if not spr or not spr.palettes or not spr.palettes[1] then
+    app.alert("Abre un sprite primero para agregar colores a su paleta.")
+    return
+  end
+  if not colors or #colors == 0 then return end
+  local existing = allowDuplicates and {} or F.paletteLookup()
+  local toAdd = {}
+  local seenLocal = {}
+  for _, col in ipairs(colors) do
+    local key = C.rgbKey(col)
+    if allowDuplicates or (not existing[key] and not seenLocal[key]) then
+      toAdd[#toAdd + 1] = C.toRgb(col)
+      seenLocal[key] = true
+    end
+  end
+  if #toAdd == 0 then return end
+  app.transaction("Agregar rampa a paleta", function()
+    local pal = spr.palettes[1]
+    local startIdx = #pal
+    pal:resize(startIdx + #toAdd)
+    for i, col in ipairs(toAdd) do
+      pal:setColor(startIdx + i - 1, col)
+    end
+  end)
+  palCache.dirty = true
+  app.refresh()
+  F.repaint()
+  P.repaint()
+end
+
+function F.setAppColor(isBg, col)
+  internalColorSet = true
+  pcall(function()
+    if isBg then app.bgColor = C.toRgb(col) else app.fgColor = C.toRgb(col) end
+  end)
+  internalColorSet = false
+end
+
+function F.commitEdit()
+  if not editState then return end
+  local es = editState
+  editState = nil
+  local v = tonumber(es.buf)
+  if v then
+    es.apply(clamp(round(v), es.min, es.max))
+    boundsDirty = 2
+  end
+  F.rebuild(true)
+end
+
+local function drawHeroColorCard(gc, rect, title, col, isSelected, hover)
+  gc.color = isSelected and Color{r=48, g=74, b=110} or (hover and PAL.hover or PAL.bar)
+  gc:fillRect(rect)
+  local swW = (rect.width >= 112) and 22 or 16
+  local sw = Rectangle(rect.x + 3, rect.y + 3, swW, rect.height - 6)
+  gc.color = state.grayPreview and C.toGray(col) or col
+  gc:fillRect(sw)
+  gc.color = PAL.line
+  gc:strokeRect(sw)
+  gc.color = isSelected and PAL.active or PAL.line
+  gc:strokeRect(rect)
+  if isSelected then
+    gc:strokeRect(Rectangle(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2))
+  end
+  local sz = gc:measureText(title)
+  gc.color = isSelected and PAL.text or PAL.dim
+  gc:fillText(title, sw.x + sw.width + 4, rect.y + math.floor((rect.height - sz.height) / 2))
+  if isSelected then
+    gc.color = PAL.pinGold
+    gc:fillRect(Rectangle(rect.x + rect.width - 5, rect.y + math.floor(rect.height / 2) - 1, 3, 3))
+  end
+end
+
+local function getSliderValue(key) return state[key] or 0 end
+local function setSliderValue(key, v) state[key] = v end
+
+function F.ensureLayout(w, h)
+  local chipsCount = math.min(MAX_CHIPS, #state.pinned + #state.history)
+  local key = string.format("%dx%d:%s:%d:%d:%d",
+    w, h, tostring(state.showSettings), state.swatchCount, state.bridgeSteps, chipsCount)
+  if layoutKey == key then return end
+  layoutKey = key
+
+  zones = {swatches={}, plusBtns={}, sliders={}, chips={}, rows={}}
+  -- Fila 1 compacta (cabe en el nuevo ancho minimo MIN_HEADER_W = 224 px):
+  -- [Get] [Auto] [Gris] ... [Paleta] [Ajustes v]
+  local x = 3
+  local optW = 54
+  local palW = 42
+  zones.getBtn  = Rectangle(x, 3, 25, 16); x = x + 27
+  zones.autoBtn = Rectangle(x, 3, 31, 16); x = x + 33
+  zones.grayBtn = Rectangle(x, 3, 27, 16); x = x + 30
+  zones.optBtn  = Rectangle(w - optW - 3, 3, optW, 16)
+  zones.palBtn  = Rectangle(zones.optBtn.x - palW - 2, 3, palW, 16)
+  zones.infoX   = x
+
+  -- Fila 2 protagonica exclusiva: [ Principal ] [<>] [ Secundario ]
+  local heroY, heroH = 25, 22
+  local swapW, hGap = 18, 2
+  local cardW = math.floor((w - 6 - swapW - hGap * 2) / 2)
+  zones.fgPill  = Rectangle(3, heroY, cardW, heroH)
+  zones.swapBtn = Rectangle(3 + cardW + hGap, heroY, swapW, heroH)
+  local bgX = zones.swapBtn.x + swapW + hGap
+  zones.bgPill  = Rectangle(bgX, heroY, w - 3 - bgX, heroH)
+
+  local chipsY = 51
+  local chipList = {}
+  for _, p in ipairs(state.pinned) do
+    if #chipList < MAX_CHIPS then chipList[#chipList + 1] = {color=p, pinned=true} end
+  end
+  for _, hc in ipairs(state.history) do
+    if #chipList < MAX_CHIPS then chipList[#chipList + 1] = {color=hc, pinned=false} end
+  end
+  zones.chipsLabelX = 4
+  zones.chipsY = chipsY
+  local chipStartX = 34
+  for i, item in ipairs(chipList) do
+    local cx = chipStartX + (i - 1) * 14
+    if cx + 12 <= w - 3 then
+      zones.chips[#zones.chips + 1] = {
+        rect=Rectangle(cx, chipsY, 12, 12),
+        color=item.color, pinned=item.pinned, index=i,
+      }
+    end
+  end
+
+  local rampsTop = 67
+  local ramps = state.ramps
+  local rowDefs = {
+    {id="shade",  label="Shade",  colors=ramps.shade,  center=ramps.centerIndex, modeKey="shadeMode"},
+    {id="light",  label="Light",  colors=ramps.light,  center=ramps.centerIndex},
+    {id="hue",    label="Hue",    colors=ramps.hue,    center=ramps.centerIndex, modeKey="hueMode"},
+    {id="bridge", label="Puente", colors=ramps.bridge, center=nil,               modeKey="bridgeMode"},
+  }
+
+  for rIdx, rd in ipairs(rowDefs) do
+    local y = rampsTop + (rIdx - 1) * (SWATCH_H + ROW_GAP)
+    local mRect = nil
+    if rd.modeKey then
+      local mW, mH = 35, 14
+      mRect = Rectangle(LABEL_COL_W - mW, y + 1, mW, mH)
+      zones[rd.modeKey] = mRect
+    end
+    local swList = {}
+    local n = #rd.colors
+    local stripBorderRect = Rectangle(STRIP_X, y, n * SWATCH_W + 2, SWATCH_H + 2)
+    for i = 1, n do
+      local sx = STRIP_X + 1 + (i - 1) * SWATCH_W
+      local swRect = Rectangle(sx, y + 1, SWATCH_W, SWATCH_H)
+      local entry = {
+        rect=swRect, color=rd.colors[i], rowId=rd.id, index=i,
+        isAnchor=(rd.center == i) or (rd.id == "bridge" and (i == 1 or i == n)),
+      }
+      swList[#swList + 1] = entry
+      zones.swatches[#zones.swatches + 1] = entry
+    end
+    local plusRect = Rectangle(stripBorderRect.x + stripBorderRect.width + 3, y + 1, PLUS_W, SWATCH_H)
+    zones.plusBtns[#zones.plusBtns + 1] = {rect=plusRect, colors=rd.colors, id=rd.id}
+    zones.rows[#zones.rows + 1] = {
+      id=rd.id, label=rd.label, y=y, rowH=SWATCH_H + 2,
+      stripBorderRect=stripBorderRect,
+      modeKey=rd.modeKey, modeRect=mRect, swatches=swList, plusRect=plusRect,
+    }
+  end
+
+  zones.bridgeRowRect = Rectangle(0, rampsTop + 3 * (SWATCH_H + ROW_GAP), w, SWATCH_H + 2)
+
+  local barsTop = rampsTop + 4 * SWATCH_H + 3 * ROW_GAP + 7
+  local function addSliderZone(key, label, ry, lo, hi, trackW)
+    local labelW, boxW, sGap = 40, 28, 3
+    local barX = 4 + labelW
+    local barW = trackW or SLIDER_TRACK_FIXED_W
+    zones.sliders[#zones.sliders + 1] = {
+      key=key, label=label, ry=ry,
+      barRect=Rectangle(barX, ry, barW, 14),
+      boxRect=Rectangle(barX + barW + sGap, ry, boxW, 14),
+      min=lo, max=hi,
+    }
+  end
+
+  addSliderZone("swatchCount", "Tonos",  barsTop,      3, 15, SLIDER_TRACK_FIXED_W)
+  addSliderZone("bridgeSteps", "Puente", barsTop + 17, 1, 14, SLIDER_TRACK_FIXED_W)
+
+  if state.showSettings then
+    local sy = barsTop + 35
+    zones.settingsBox = Rectangle(3, sy, MIN_HEADER_W - 6, 58)
+    local cy = sy + 4
+    addSliderZone("hueShift",   "Matiz",  cy,      0,  60, SLIDER_TRACK_FIXED_W - 6)
+    addSliderZone("satShift",   "Satur.", cy + 17, 0, 100, SLIDER_TRACK_FIXED_W - 6)
+    addSliderZone("lightShift", "Luz",    cy + 34, 10, 100, SLIDER_TRACK_FIXED_W - 46)
+    zones.resetBtn = Rectangle(MIN_HEADER_W - 45, cy + 34, 38, 14)
+  end
+end
+
+-- Descripciones flotantes para cada opcion, modo y barra de la ventana principal Rampas de Color
+local MAIN_TOOLTIPS = {
+  get = function() return "Get (capturar)", {"Toma el color Principal y Secundario actuales de Aseprite."} end,
+  auto = function() return "Auto (sincronizar)", {"Actualiza las rampas automaticamente cuando cambias de color en Aseprite."} end,
+  gray = function() return "Gris (valores)", {"Muestra todas las rampas en escala de grises para revisar contraste."} end,
+  pal = function() return "Mapa de Paleta", {"Abre o cierra el generador visual de paletas conectadas."} end,
+  opt = function() return "Ajustes finos", {"Despliega las barras de Matiz, Saturacion y Luz para afinar las rampas."} end,
+  fg = function() return "Color Principal", {"Clic izq: usarlo como base de las rampas. Clic der: capturar de Aseprite."} end,
+  bg = function() return "Color Secundario", {"Clic izq: usarlo como base de las rampas. Clic der: capturar de Aseprite."} end,
+  swap = function() return "Intercambiar", {"Invierte el color Principal y el Secundario."} end,
+  shadeMode = function()
+    return "Modo Shade (" .. state.shadeMode .. ")", {
+      "Sol: Ilumina hacia amarillo calido y sombrea hacia azul frio.",
+      "Arco: Gira el matiz en arco suave hacia sombras frias y luces calidas.",
+    }
+  end,
+  hueMode = function()
+    return "Modo Hue (" .. state.hueMode .. ")", {
+      "Paso: Recorre matices vecinos paso a paso (analogos).",
+      "Armon: Salta a angulos armonicos (analogos, triadas y complementarios).",
+    }
+  end,
+  bridgeMode = function()
+    return "Modo Puente (" .. state.bridgeMode .. ")", {
+      "Suave: Mezcla perceptual pareja sin tonos grises lodosos en el centro.",
+      "RGB: Mezcla directa de canales rojo/verde/azul.",
+      "HSL: Recorre el circulo cromatico (efecto arcoiris).",
+    }
+  end,
+  ["msl:swatchCount"] = function() return "Tonos (3 a 15)", {"Cantidad de cuadros en Shade, Light y Hue."} end,
+  ["msl:bridgeSteps"] = function() return "Puente (1 a 14)", {"Tonos intermedios entre Principal y Secundario."} end,
+  ["msl:hueShift"]    = function() return "Matiz (hue-shift)", {"Cuanto gira el matiz en sombras y luces dentro de Shade y Hue."} end,
+  ["msl:satShift"]    = function() return "Saturacion", {"Cuanto cambia la intensidad del color hacia sombras y luces."} end,
+  ["msl:lightShift"]  = function() return "Luz", {"Amplitud total entre el tono mas oscuro y el mas claro."} end,
+  reset = function() return "Reset", {"Restablece Matiz, Saturacion y Luz a sus valores base."} end,
+}
+
+local function mainTooltipRect(hz, w)
+  if hz == "get" then return zones.getBtn
+  elseif hz == "auto" then return zones.autoBtn
+  elseif hz == "gray" then return zones.grayBtn
+  elseif hz == "pal" then return zones.palBtn
+  elseif hz == "opt" then return zones.optBtn
+  elseif hz == "fg" then return zones.fgPill
+  elseif hz == "bg" then return zones.bgPill
+  elseif hz == "swap" then return zones.swapBtn
+  elseif hz == "shadeMode" then return zones.shadeMode
+  elseif hz == "hueMode" then return zones.hueMode
+  elseif hz == "bridgeMode" then return zones.bridgeMode
+  elseif hz == "reset" then return zones.resetBtn
+  elseif hz and hz:sub(1, 4) == "msl:" then
+    local sk = hz:sub(5)
+    for _, sl in ipairs(zones.sliders or {}) do
+      if sl.key == sk then return Rectangle(4, sl.ry, w - 8, 14) end
+    end
+  end
+  return nil
+end
+
+function F.onPaint(ev)
+  local gc = ev.context
+  local w, h = gc.width, gc.height
+  if not chromeW and dlg then
+    local ok, b = pcall(function() return dlg.bounds end)
+    if ok and b and w > 0 and h > 0 then
+      chromeW = math.max(0, b.width - w)
+      chromeH = math.max(0, b.height - h)
+    end
+  end
+
+  F.ensureLayout(w, h)
+  local palMap = F.paletteLookup()
+
+  gc.color = PAL.surface
+  gc:fillRect(Rectangle(0, 0, w, h))
+
+  -- 1. Barra superior limpia de opciones
+  gc.color = PAL.bar
+  gc:fillRect(Rectangle(0, 0, w, 22))
+  drawBtn(gc, zones.getBtn, "Get", false, state.hoverZone == "get")
+  drawBtn(gc, zones.autoBtn, "Auto", state.autoPick, state.hoverZone == "auto")
+  drawBtn(gc, zones.grayBtn, "Gris", state.grayPreview, state.hoverZone == "gray")
+  drawBtn(gc, zones.palBtn, "Paleta", palDlg ~= nil, state.hoverZone == "pal", PAL.bridgeOn)
+
+  -- 1b. Fila protagonica dedicada: Color Principal y Color Secundario
+  drawHeroColorCard(gc, zones.fgPill, "Principal",  state.baseFg, state.activeSlot == 1, state.hoverZone == "fg")
+  drawBtn(gc, zones.swapBtn, "<>", false, state.hoverZone == "swap")
+  drawHeroColorCard(gc, zones.bgPill, "Secundario", state.baseBg, state.activeSlot == 2, state.hoverZone == "bg")
+
+  local optRect = zones.optBtn
+  gc.color = state.showSettings and PAL.active or (state.hoverZone == "opt" and PAL.hover or PAL.button)
+  gc:fillRect(optRect)
+  gc.color = PAL.line
+  gc:strokeRect(optRect)
+  local osz = gc:measureText("Ajustes")
+  gc.color = PAL.text
+  gc:fillText("Ajustes", optRect.x + 3, 3 + math.floor((16 - osz.height) / 2))
+  drawArrow(gc, optRect.x + optRect.width - 7, 11, state.showSettings)
+
+  if state.hoverInfo and zones.palBtn.x - zones.infoX >= 40 then
+    local hsz = gc:measureText(state.hoverInfo)
+    gc.color = PAL.dim
+    gc:fillText(state.hoverInfo, zones.infoX, 3 + math.floor((16 - hsz.height) / 2))
+  end
+
+  -- 2. Historial + Pines
+  gc.color = PAL.dim
+  gc:fillText("Hist", zones.chipsLabelX, zones.chipsY + 2)
+  for _, ch in ipairs(zones.chips) do
+    gc.color = state.grayPreview and C.toGray(ch.color) or ch.color
+    gc:fillRect(ch.rect)
+    local isHov = (state.hoverZone == ("chip:" .. ch.index))
+    gc.color = isHov and PAL.text or PAL.line
+    gc:strokeRect(ch.rect)
+    if ch.pinned then
+      gc.color = PAL.pinGold
+      gc:fillRect(Rectangle(ch.rect.x + 1, ch.rect.y + 1, 3, 3))
+    end
+  end
+
+  -- 3. Las 5 rampas
+  local modeLabels = {shadeMode=state.shadeMode, hueMode=state.hueMode, bridgeMode=state.bridgeMode}
+  for _, row in ipairs(zones.rows) do
+    local lsz = gc:measureText(row.label)
+    gc.color = PAL.dim
+    gc:fillText(row.label, 4, row.y + math.floor((row.rowH - lsz.height) / 2))
+    if row.modeKey and row.modeRect then
+      drawBtn(gc, row.modeRect, modeLabels[row.modeKey], false, state.hoverZone == row.modeKey)
+    end
+    local hoveredSw = nil
+    for _, sw in ipairs(row.swatches) do
+      local col = sw.color
+      gc.color = state.grayPreview and C.toGray(col) or col
+      gc:fillRect(sw.rect)
+      if state.hoverZone == (sw.rowId .. ":" .. sw.index) then hoveredSw = sw end
+      local bright = C.luma(col) > 140
+      if sw.isAnchor then
+        gc.color = bright and PAL.markDark or PAL.markLight
+        local mx = sw.rect.x + math.floor(SWATCH_W / 2)
+        gc:fillRect(Rectangle(mx - 1, sw.rect.y + 1, 3, 2))
+      end
+      if palMap[C.rgbKey(col)] then
+        gc.color = bright and PAL.markDark or PAL.markLight
+        gc:fillRect(Rectangle(sw.rect.x + SWATCH_W - 3, sw.rect.y + SWATCH_H - 3, 2, 2))
+      end
+    end
+    gc.color = PAL.line
+    gc:strokeRect(row.stripBorderRect)
+    if hoveredSw then
+      gc.color = PAL.text
+      gc:strokeRect(hoveredSw.rect)
+    end
+    drawBtn(gc, row.plusRect, "+", false, state.hoverZone == ("plus:" .. row.id))
+  end
+
+  -- 4. Caja de Ajustes
+  if state.showSettings and zones.settingsBox then
+    gc.color = PAL.bar
+    gc:fillRect(zones.settingsBox)
+    gc.color = PAL.line
+    gc:strokeRect(zones.settingsBox)
+    if zones.resetBtn then
+      drawBtn(gc, zones.resetBtn, "Reset", false, state.hoverZone == "reset")
+    end
+  end
+
+  -- 5. Barras deslizables
+  for _, sl in ipairs(zones.sliders) do
+    local val = getSliderValue(sl.key)
+    local lsz = gc:measureText(sl.label)
+    gc.color = PAL.dim
+    gc:fillText(sl.label, 6, sl.ry + math.floor((14 - lsz.height) / 2))
+
+    gc.color = PAL.surface
+    gc:fillRect(sl.barRect)
+    local t = clamp((val - sl.min) / math.max(1, sl.max - sl.min), 0, 1)
+    local fillW = round((sl.barRect.width - 2) * t)
+    if fillW > 0 then
+      local draggingThis = sliderDrag and sliderDrag.key == sl.key
+      gc.color = draggingThis and PAL.active or PAL.button
+      gc:fillRect(Rectangle(sl.barRect.x + 1, sl.barRect.y + 1, fillW, sl.barRect.height - 2))
+    end
+    gc.color = PAL.line
+    gc:strokeRect(sl.barRect)
+
+    local isEditing = editState and editState.key == sl.key
+    gc.color = PAL.input
+    gc:fillRect(sl.boxRect)
+    gc.color = isEditing and PAL.active or PAL.line
+    gc:strokeRect(sl.boxRect)
+    local txt = isEditing and (editState.buf .. "|") or tostring(val)
+    local tsz = gc:measureText(txt)
+    gc.color = PAL.text
+    gc:fillText(txt, sl.boxRect.x + math.max(2, math.floor((sl.boxRect.width - tsz.width) / 2)),
+      sl.ry + math.floor((14 - tsz.height) / 2))
+  end
+
+  -- 6. Cuadro flotante informativo con retardo en Rampas de Color
+  if mainTooltipVisible and state.hoverZone and not sliderDrag then
+    local fn = MAIN_TOOLTIPS[state.hoverZone]
+    if fn then
+      local title, lines = fn()
+      drawFloatingTooltip(gc, w, h, mainTooltipRect(state.hoverZone, w), title, lines)
+    end
+  end
+end
+
+local function sliderValFromX(sl, mx)
+  local t = clamp((mx - sl.barRect.x) / math.max(1, sl.barRect.width), 0, 1)
+  return round(sl.min + t * (sl.max - sl.min))
+end
+
+function F.applyNewBase(col, targetSlot)
+  local rgb = C.toRgb(col)
+  F.pushHistory(rgb)
+  if targetSlot == 2 then
+    state.baseBg = rgb
+    F.setAppColor(true, rgb)
+  else
+    state.baseFg = rgb
+    F.setAppColor(false, rgb)
+  end
+  boundsDirty = 2
+  F.rebuild(false)
+end
+
+function F.onMouseDown(ev)
+  mainTooltipVisible = false
+  mainTooltipWait = 0
+  if editState then
+    local keep = false
+    for _, sl in ipairs(zones.sliders or {}) do
+      if sl.key == editState.key and contains(ev.x, ev.y, sl.boxRect) then keep = true; break end
+    end
+    if not keep then F.commitEdit() end
+  end
+
+  if contains(ev.x, ev.y, zones.fgPill) then
+    if ev.button == MouseButton.RIGHT then
+      state.baseFg = C.toRgb(app.fgColor)
+      F.pushHistory(state.baseFg)
+    else
+      state.activeSlot = 1
+    end
+    boundsDirty = 2
+    F.rebuild(false)
+    return
+  elseif contains(ev.x, ev.y, zones.bgPill) then
+    if ev.button == MouseButton.RIGHT then
+      state.baseBg = C.toRgb(app.bgColor)
+      F.pushHistory(state.baseBg)
+    else
+      state.activeSlot = 2
+    end
+    boundsDirty = 2
+    F.rebuild(false)
+    return
+  elseif contains(ev.x, ev.y, zones.swapBtn) then
+    state.baseFg, state.baseBg = state.baseBg, state.baseFg
+    F.setAppColor(false, state.baseFg)
+    F.setAppColor(true, state.baseBg)
+    F.rebuild(false)
+    return
+  elseif contains(ev.x, ev.y, zones.getBtn) then
+    state.baseFg = C.toRgb(app.fgColor)
+    state.baseBg = C.toRgb(app.bgColor)
+    F.pushHistory(state.baseBg)
+    F.pushHistory(state.baseFg)
+    boundsDirty = 2
+    F.rebuild(false)
+    return
+  elseif contains(ev.x, ev.y, zones.autoBtn) then
+    state.autoPick = not state.autoPick
+    boundsDirty = 2
+    F.repaint()
+    return
+  elseif contains(ev.x, ev.y, zones.grayBtn) then
+    state.grayPreview = not state.grayPreview
+    F.repaint()
+    return
+  elseif contains(ev.x, ev.y, zones.palBtn) then
+    P.toggleWindow()
+    return
+  elseif contains(ev.x, ev.y, zones.optBtn) then
+    state.showSettings = not state.showSettings
+    layoutKey = nil
+    boundsDirty = 2
+    F.enforceLockedWindowSize()
+    F.repaint()
+    return
+  elseif contains(ev.x, ev.y, zones.shadeMode) then
+    state.shadeMode = (state.shadeMode == "Sol") and "Arco" or "Sol"
+    boundsDirty = 2
+    F.rebuild(false)
+    return
+  elseif contains(ev.x, ev.y, zones.hueMode) then
+    state.hueMode = (state.hueMode == "Paso") and "Armon" or "Paso"
+    boundsDirty = 2
+    F.rebuild(false)
+    return
+  elseif contains(ev.x, ev.y, zones.bridgeMode) then
+    if state.bridgeMode == "Suave" then state.bridgeMode = "RGB"
+    elseif state.bridgeMode == "RGB" then state.bridgeMode = "HSL"
+    else state.bridgeMode = "Suave" end
+    boundsDirty = 2
+    F.rebuild(false)
+    return
+  end
+
+  for _, ch in ipairs(zones.chips or {}) do
+    if contains(ev.x, ev.y, ch.rect) then
+      if ev.button == MouseButton.RIGHT then F.togglePin(ch.color)
+      else F.applyNewBase(ch.color, state.activeSlot) end
+      return
+    end
+  end
+
+  for _, sw in ipairs(zones.swatches or {}) do
+    if contains(ev.x, ev.y, sw.rect) then
+      if ev.button == MouseButton.MIDDLE or ev.altKey then
+        F.applyNewBase(sw.color, (ev.button == MouseButton.RIGHT) and 2 or state.activeSlot)
+      elseif ev.button == MouseButton.RIGHT then
+        F.setAppColor(true, sw.color)
+      else
+        F.setAppColor(false, sw.color)
+      end
+      return
+    end
+  end
+
+  for _, pb in ipairs(zones.plusBtns or {}) do
+    if contains(ev.x, ev.y, pb.rect) then
+      F.addRampToPalette(pb.colors, ev.shiftKey == true)
+      return
+    end
+  end
+
+  if state.showSettings and contains(ev.x, ev.y, zones.resetBtn) then
+    state.swatchCount = 7
+    state.bridgeSteps = 4
+    state.hueShift = 28
+    state.satShift = 35
+    state.lightShift = 62
+    boundsDirty = 2
+    F.rebuild(true)
+    return
+  end
+
+  for _, sl in ipairs(zones.sliders or {}) do
+    if contains(ev.x, ev.y, sl.barRect) then
+      sliderDrag = sl
+      setSliderValue(sl.key, sliderValFromX(sl, ev.x))
+      boundsDirty = 2
+      F.rebuild(true)
+      return
+    elseif contains(ev.x, ev.y, sl.boxRect) then
+      editState = {
+        key=sl.key, buf=tostring(getSliderValue(sl.key)), replace=true,
+        min=sl.min, max=sl.max,
+        apply=function(v) setSliderValue(sl.key, v) end,
+      }
+      F.repaint()
+      return
+    end
+  end
+end
+
+function F.onMouseMove(ev)
+  if sliderDrag then
+    local nextVal = sliderValFromX(sliderDrag, ev.x)
+    if nextVal ~= getSliderValue(sliderDrag.key) then
+      setSliderValue(sliderDrag.key, nextVal)
+      boundsDirty = 2
+      F.rebuild(true)
+    end
+    return
+  end
+
+  local hz, hinfo = nil, nil
+  if contains(ev.x, ev.y, zones.fgPill) then hz = "fg"; hinfo = C.hex(state.baseFg)
+  elseif contains(ev.x, ev.y, zones.bgPill) then hz = "bg"; hinfo = C.hex(state.baseBg)
+  elseif contains(ev.x, ev.y, zones.swapBtn) then hz = "swap"
+  elseif contains(ev.x, ev.y, zones.getBtn) then hz = "get"
+  elseif contains(ev.x, ev.y, zones.autoBtn) then hz = "auto"
+  elseif contains(ev.x, ev.y, zones.grayBtn) then hz = "gray"
+  elseif contains(ev.x, ev.y, zones.palBtn) then hz = "pal"
+  elseif contains(ev.x, ev.y, zones.optBtn) then hz = "opt"
+  elseif contains(ev.x, ev.y, zones.shadeMode) then hz = "shadeMode"
+  elseif contains(ev.x, ev.y, zones.hueMode) then hz = "hueMode"
+  elseif contains(ev.x, ev.y, zones.bridgeMode) then hz = "bridgeMode"
+  elseif state.showSettings and contains(ev.x, ev.y, zones.resetBtn) then hz = "reset"
+  end
+
+  if not hz then
+    for _, ch in ipairs(zones.chips or {}) do
+      if contains(ev.x, ev.y, ch.rect) then
+        hz = "chip:" .. ch.index
+        hinfo = C.hex(ch.color)
+        break
+      end
+    end
+  end
+  if not hz then
+    for _, sw in ipairs(zones.swatches or {}) do
+      if contains(ev.x, ev.y, sw.rect) then
+        hz = sw.rowId .. ":" .. sw.index
+        hinfo = C.hex(sw.color)
+        break
+      end
+    end
+  end
+  if not hz then
+    for _, pb in ipairs(zones.plusBtns or {}) do
+      if contains(ev.x, ev.y, pb.rect) then hz = "plus:" .. pb.id; break end
+    end
+  end
+  if not hz then
+    for _, sl in ipairs(zones.sliders or {}) do
+      if ev.y >= sl.ry and ev.y < sl.ry + 15 and ev.x >= 4 and ev.x < sl.barRect.x then
+        hz = "msl:" .. sl.key
+        break
+      end
+    end
+  end
+
+  if hz ~= state.hoverZone or hinfo ~= state.hoverInfo then
+    if hz ~= state.hoverZone then
+      mainTooltipVisible = false
+      mainTooltipWait = (hz and MAIN_TOOLTIPS[hz]) and 4 or 0
+    end
+    state.hoverZone = hz
+    state.hoverInfo = hinfo
+    F.repaint()
+  end
+end
+
+function F.onMouseUp()
+  if sliderDrag then
+    sliderDrag = nil
+    F.enforceLockedWindowSize()
+  end
+end
+
+function F.onWheel(ev)
+  local d = ev.deltaY or 0
+  if d == 0 then return end
+  local dir = (d < 0) and 1 or -1
+  for _, sl in ipairs(zones.sliders or {}) do
+    if contains(ev.x, ev.y, sl.barRect) or contains(ev.x, ev.y, sl.boxRect) then
+      if editState then F.commitEdit() end
+      local cur = getSliderValue(sl.key)
+      local isCount = (sl.key == "bridgeSteps" or sl.key == "swatchCount")
+      local step = isCount and 1 or (ev.shiftKey and 1 or 3)
+      setSliderValue(sl.key, clamp(cur + dir * step, sl.min, sl.max))
+      boundsDirty = 2
+      F.rebuild(isCount)
+      return
+    end
+  end
+  if contains(ev.x, ev.y, zones.bridgeRowRect) then
+    state.bridgeSteps = clamp(state.bridgeSteps + dir, 1, 14)
+    boundsDirty = 2
+    F.rebuild(true)
+  end
+end
+
+function F.onKeyDown(ev)
+  if not editState then return end
+  local function tryLiveMainApply()
+    local v = tonumber(editState.buf)
+    if v and v >= editState.min and v <= editState.max then
+      editState.apply(round(v))
+      boundsDirty = 2
+      F.rebuild(true)
+    else
+      F.repaint()
+    end
+  end
+  if ev.code == "Enter" or ev.code == "NumpadEnter" then
+    F.commitEdit()
+  elseif ev.code == "Escape" then
+    editState = nil
+    F.repaint()
+  elseif ev.code == "Backspace" then
+    if editState.replace then editState.buf = "" else editState.buf = editState.buf:sub(1, -2) end
+    editState.replace = false
+    tryLiveMainApply()
+  else
+    local digit = ev.code and (ev.code:match("^Digit(%d)$") or ev.code:match("^Numpad(%d)$"))
+    if not digit and type(ev.key) == "string" and ev.key:match("^%d$") then digit = ev.key end
+    if digit then
+      if editState.replace then
+        editState.buf = digit
+        editState.replace = false
+      elseif #editState.buf < 3 then
+        editState.buf = editState.buf .. digit
+      end
+      tryLiveMainApply()
+    else
+      return
+    end
+  end
+  pcall(function() ev:stopPropagation() end)
+end
+
+function F.onFgChanged()
+  if closing or internalColorSet or not state.autoPick then return end
+  local nextFg = C.toRgb(app.fgColor)
+  if not C.sameRgb(nextFg, state.baseFg) then
+    state.baseFg = nextFg
+    F.pushHistory(nextFg)
+    boundsDirty = 2
+    F.rebuild(false)
+  end
+end
+
+function F.onBgChanged()
+  if closing or internalColorSet or not state.autoPick then return end
+  local nextBg = C.toRgb(app.bgColor)
+  if not C.sameRgb(nextBg, state.baseBg) then
+    state.baseBg = nextBg
+    F.pushHistory(nextBg)
+    boundsDirty = 2
+    F.rebuild(false)
+  end
+end
+
+function F.onSiteChanged()
+  if closing then return end
+  F.watchActiveSprite()
+  F.repaint()
+  P.repaint()
+end
+
+function F.finish()
+  if closing then return end
+  if editState then F.commitEdit() end
+  if palEditState then P.commitEdit() end
+  pcall(function()
+    if palDlg and palDlg.bounds then savedPalPos = {x=palDlg.bounds.x, y=palDlg.bounds.y} end
+  end)
+  closing = true
+  if palDlg then
+    local pd = palDlg
+    palDlg = nil
+    pcall(function() pd:close() end)
+  end
+  if boundsTimer then pcall(function() boundsTimer:stop() end) end
+  if fgListener then pcall(function() app.events:off(fgListener) end) end
+  if bgListener then pcall(function() app.events:off(bgListener) end) end
+  if siteListener then pcall(function() app.events:off(siteListener) end) end
+  if spriteListener and watchedSprite then
+    pcall(function() watchedSprite.events:off(spriteListener) end)
+  end
+  spriteListener, watchedSprite = nil, nil
+  F.savePrefs()
+end
+
+math.randomseed(os.time())
+F.watchActiveSprite()
+
+dlg = Dialog{
+  title="Rampas de Color",
+  onclose=function()
+    F.finish()
+    if _G.__RAMPAS_COLOR_DLG == dlg then
+      _G.__RAMPAS_COLOR_DLG = nil
+      _G.__RAMPAS_COLOR_SAVE = nil
+    end
+    dlg = nil
+  end,
+}
+
+dlg:canvas{
+  id="studio",
+  width=MIN_HEADER_W,
+  height=MIN_COMPACT_H,
+  hexpand=true, vexpand=true, focus=true,
+  onpaint=F.onPaint,
+  onmousedown=F.onMouseDown,
+  onmousemove=F.onMouseMove,
+  onmouseup=F.onMouseUp,
+  onwheel=F.onWheel,
+  onkeydown=F.onKeyDown,
+  onmouseleave=function()
+    sliderDrag = nil
+    mainTooltipVisible = false
+    mainTooltipWait = 0
+    if state.hoverZone or state.hoverInfo then
+      state.hoverZone, state.hoverInfo = nil, nil
+      F.repaint()
+    end
+  end,
+}
+
+pcall(function() fgListener = app.events:on("fgcolorchange", F.onFgChanged) end)
+pcall(function() bgListener = app.events:on("bgcolorchange", F.onBgChanged) end)
+pcall(function() siteListener = app.events:on("sitechange", F.onSiteChanged) end)
+
+_G.__RAMPAS_COLOR_DLG = dlg
+_G.__RAMPAS_COLOR_SAVE = function() F.finish() end
+
+dlg:show{wait=false, autoscrollbars=false}
+pcall(function()
+  local b = dlg.bounds
+  if b then
+    chromeW = math.max(0, b.width - MIN_HEADER_W)
+    chromeH = math.max(0, b.height - MIN_COMPACT_H)
+    local reqW, reqH = F.requiredContentSize()
+    local x = savedPos and savedPos.x or b.x
+    local y = savedPos and savedPos.y or b.y
+    savedPos = {x=x, y=y}
+    dlg.bounds = Rectangle(x, y, reqW + chromeW, reqH + chromeH)
+  end
+end)
+
+boundsTimer = Timer{
+  interval=0.2,
+  ontick=function()
+    if closing or not dlg then return end
+    pcall(function()
+      local b = dlg.bounds
+      if b then
+        if not savedPos or b.x ~= savedPos.x or b.y ~= savedPos.y then
+          savedPos = {x=b.x, y=b.y}
+          boundsDirty = 2
+        end
+        if chromeW and chromeH and not sliderDrag then
+          local reqW, reqH = F.requiredContentSize()
+          local tw, th = reqW + chromeW, reqH + chromeH
+          if b.width ~= tw or b.height ~= th then
+            dlg.bounds = Rectangle(b.x, b.y, tw, th)
+          end
+        end
+      end
+      if palDlg and palChromeW and palChromeH and not palSliderDrag then
+        local pb = palDlg.bounds
+        if pb then
+          if not savedPalPos or pb.x ~= savedPalPos.x or pb.y ~= savedPalPos.y then
+            savedPalPos = {x=pb.x, y=pb.y}
+            boundsDirty = 2
+          end
+          local pw, ph = P.requiredSize()
+          local ptw, pth = pw + palChromeW, ph + palChromeH
+          if pb.width ~= ptw or pb.height ~= pth then
+            palDlg.bounds = Rectangle(pb.x, pb.y, ptw, pth)
+          end
+        end
+      end
+    end)
+    if not closing and dlg and state.hoverZone and not mainTooltipVisible and mainTooltipWait > 0 and not sliderDrag then
+      mainTooltipWait = mainTooltipWait - 1
+      if mainTooltipWait == 0 then
+        mainTooltipVisible = true
+        F.repaint()
+      end
+    end
+    if palDlg and palHoverZone and not palTooltipVisible and palTooltipWait > 0 and not palSliderDrag then
+      palTooltipWait = palTooltipWait - 1
+      if palTooltipWait == 0 then
+        palTooltipVisible = true
+        P.repaint()
+      end
+    end
+    if boundsDirty > 0 then
+      boundsDirty = boundsDirty - 1
+      if boundsDirty == 0 then F.savePrefs() end
+    end
+  end,
+}
+boundsTimer:start()
