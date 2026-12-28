@@ -1062,6 +1062,13 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local function routeKeys(startPole, famList, endPole)
     local keys = {{L=startPole.L, C=startPole.C, H=startPole.H}}
     local prev = startPole.H
+    -- Si Viol. ocupa el arco calido solo (ej. Azul + Viol.), anadir luz rosada entre Claro y Violeta
+    if startPole == light and #famList == 1 and famList[1].id == "violet" then
+      local vf = famList[1]
+      local pinkH = unwrapDown(prev, 344)
+      keys[#keys + 1] = {L=0.78, C=vf.C * 0.68, H=pinkH, fam="violet"}
+      prev = pinkH
+    end
     for _, f in ipairs(famList) do
       local hh = unwrapDown(prev, f.h)
       keys[#keys + 1] = {L=f.L, C=f.C, H=hh, fam=f.id}
@@ -1209,20 +1216,24 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
             {L=pole.L + 0.03, C=math.max(pole.C, C0 * 0.44), H=endH},
           }
         elseif isEarthBrown then
-          -- Rama independiente de cafes/tierra (caramelo/arena -> cafe medio -> chocolate/sombra calida)
+          -- Rama independiente de cafes/tierra con mas margen claro (arena/beige claro -> cafe medio -> chocolate oscuro)
           local ef = fam.earth
           keys = {
-            {L=math.min(0.76, math.max(0.62, L0 - 0.06)), C=math.min(0.088, ef.C * 1.05), H=ef.h + 12},
-            {L=ef.L, C=ef.C, H=ef.h},
-            {L=pole.L + 0.06, C=math.max(pole.C, ef.C * 0.54), H=ef.h - 14},
+            {L=math.min(0.84, math.max(0.72, L0 - 0.03)), C=math.min(0.086, ef.C * 1.02), H=ef.h + 16},
+            {L=ef.L + 0.02, C=ef.C, H=ef.h},
+            {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
           }
         elseif isVioletClean then
-          -- Rama contenida de violetas (morado oscuro -> violeta medio -> lila suave), nunca invade rojos ni cafes
+          -- Rama de violetas armonizada con la paleta que florece hacia rosado/rosa claro en las luces
           local vf = fam.violet
+          local hasWarmChrom = (famsMap.red == true or famsMap.gold == true)
+          local deepH = shiftTowardHue((vf.h - 12) % 360, dark.H, 18)
+          local midH  = (vf.h + 12) % 360
+          local pinkH = hasWarmChrom and 354 or 346
           keys = {
-            {L=0.32, C=vf.C * 0.72, H=(vf.h - 10) % 360},
-            {L=vf.L, C=vf.C * 0.92, H=vf.h},
-            {L=0.72, C=vf.C * 0.62, H=(vf.h + 14) % 360},
+            {L=0.28, C=vf.C * 0.72, H=deepH},
+            {L=0.52, C=vf.C * 0.96, H=midH},
+            {L=0.83, C=vf.C * 0.72, H=pinkH},
           }
         else
           -- Limitar el giro de matiz en ramas genericas para NO cruzar por familias no elegidas (ej. Oro->Oscuro por verde!)
@@ -1246,12 +1257,14 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         local total = cum[#cum]
         local stepB = (isDarkForest or isEarthBrown or isVioletClean) and (total / n) or math.min(total / n, ringStep)
         local cols = {}
-        local startY = isEarthBrown and math.min(188, C.luma(nodeCol) - 18)
-          or (isVioletClean and math.max(darkY + 26, C.luma(nodeCol) + 12) or C.luma(nodeCol))
-        local yStep = isDarkForest and 44 or (isEarthBrown and 38 or (isVioletClean and 34 or 22))
+        local startY = isEarthBrown and math.min(214, math.max(185, C.luma(nodeCol) - 10))
+          or (isVioletClean and math.max(darkY + 24, C.luma(nodeCol) + 10) or C.luma(nodeCol))
+        local yStep = isDarkForest and 44 or (isEarthBrown and 44 or (isVioletClean and 46 or 22))
         local targetEndY
         if isDarkForest then
           targetEndY = math.max(darkY + 14, math.min(startY - n * yStep, 58))
+        elseif isVioletClean then
+          targetEndY = math.min(lightY - 10, math.max(startY + n * yStep, 186))
         elseif towardDark then
           targetEndY = math.max(darkY + 12, startY - n * yStep)
         else
@@ -2315,10 +2328,12 @@ function P.saveFavoriteSlot(slotIdx)
   return slotIdx
 end
 
+local MAX_FAVS = 12
+
 function P.quickSaveFavorite()
   local pst = state.pal
-  local target = 6
-  for i = 1, 6 do
+  local target = MAX_FAVS
+  for i = 1, MAX_FAVS do
     if not pst.favorites[i] then target = i; break end
   end
   return P.saveFavoriteSlot(target)
@@ -2351,7 +2366,13 @@ function P.openFavoritesPopup()
   local pst = state.pal
   local favDlg
   local zonesF = {}
-  local W, H = 268, 178
+  local W, H = 316, 178
+  local VISIBLE_ROWS = 6
+  local scrollOff = 0
+  local maxScroll = MAX_FAVS - VISIBLE_ROWS
+  local sbRect = nil
+  local sbDrag = false
+
   local function saveSlot(slotIdx)
     P.saveFavoriteSlot(slotIdx)
     if favDlg then favDlg:repaint() end
@@ -2360,7 +2381,7 @@ function P.openFavoritesPopup()
     if P.loadFavoriteSlot(slotIdx) and favDlg then favDlg:close() end
   end
 
-  favDlg = Dialog{ title=tr("Paletas Favoritas (6 ranuras)", "Favorite Palettes (6 slots)") }
+  favDlg = Dialog{ title=tr("Paletas Favoritas (12 ranuras)", "Favorite Palettes (12 slots)") }
   favDlg:canvas{
     id="favCanvas", width=W, height=H, hexpand=true, vexpand=false,
     onpaint=function(ev)
@@ -2369,55 +2390,108 @@ function P.openFavoritesPopup()
       zonesF = {}
       gc.color = PAL.surface
       gc:fillRect(Rectangle(0, 0, cw, ch))
+      local sbW = 10
+      local bodyW = cw - sbW - 4
       local rowH = 26
-      for i = 1, 6 do
-        local ry = 6 + (i - 1) * (rowH + 2)
-        local entry = pst.favorites[i]
-        gc.color = PAL.bar
-        gc:fillRect(Rectangle(4, ry, cw - 8, rowH))
-        gc.color = PAL.line
-        gc:strokeRect(Rectangle(4, ry, cw - 8, rowH))
-        gc.color = PAL.dim
-        gc:fillText(tostring(i), 9, ry + 8)
+      for vis = 1, VISIBLE_ROWS do
+        local i = scrollOff + vis
+        if i <= MAX_FAVS then
+          local ry = 6 + (vis - 1) * (rowH + 2)
+          local entry = pst.favorites[i]
+          gc.color = PAL.bar
+          gc:fillRect(Rectangle(4, ry, bodyW - 4, rowH))
+          gc.color = PAL.line
+          gc:strokeRect(Rectangle(4, ry, bodyW - 4, rowH))
+          gc.color = PAL.dim
+          local numTxt = tostring(i)
+          gc:fillText(numTxt, (i < 10) and 10 or 7, ry + 8)
 
-        local saveR = Rectangle(cw - 110, ry + 4, 46, 18)
-        local loadR = Rectangle(cw - 62,  ry + 4, 42, 18)
-        local delR  = Rectangle(cw - 18,  ry + 4, 14, 18)
-        zonesF[i] = {save=saveR, load=loadR, del=delR}
+          local saveR = Rectangle(bodyW - 108, ry + 4, 46, 18)
+          local loadR = Rectangle(bodyW - 60,  ry + 4, 42, 18)
+          local delR  = Rectangle(bodyW - 16,  ry + 4, 14, 18)
+          zonesF[vis] = {slot=i, save=saveR, load=loadR, del=delR}
 
-        local stripX, stripMaxW = 22, saveR.x - 28
-        if entry and entry.preview and #entry.preview > 0 then
-          local nShow = math.min(#entry.preview, 14)
-          local sw = math.max(5, math.min(9, math.floor((stripMaxW - 24) / nShow)))
-          for k = 1, nShow do
-            local pc = entry.preview[k]
-            gc.color = Color{r=pc.r, g=pc.g, b=pc.b, a=255}
-            gc:fillRect(Rectangle(stripX + (k - 1) * sw, ry + 6, sw, 14))
+          local stripX = 24
+          local countW = 24
+          local stripW = math.max(30, saveR.x - stripX - countW - 4)
+          if entry and entry.preview and #entry.preview > 0 then
+            local nTotal = #entry.preview
+            -- Mostrar el 100% de la gama completa en el espacio disponible sin recortar ningun color
+            for k = 1, nTotal do
+              local x1 = stripX + math.floor((k - 1) * stripW / nTotal)
+              local x2 = stripX + math.floor(k * stripW / nTotal)
+              local sw = math.max(1, x2 - x1)
+              local pc = entry.preview[k]
+              gc.color = Color{r=pc.r, g=pc.g, b=pc.b, a=255}
+              gc:fillRect(Rectangle(x1, ry + 6, sw, 14))
+            end
+            gc.color = PAL.line
+            gc:strokeRect(Rectangle(stripX - 1, ry + 5, stripW + 2, 16))
+            gc.color = PAL.dim
+            gc:fillText(tostring(entry.count or nTotal), stripX + stripW + 4, ry + 8)
+          else
+            gc.color = PAL.dim
+            gc:fillText(tr("(Vacio)", "(Empty)"), stripX + 4, ry + 8)
           end
-          gc.color = PAL.dim
-          gc:fillText("(" .. tostring(entry.count or #entry.preview) .. ")", stripX + nShow * sw + 3, ry + 8)
-        else
-          gc.color = PAL.dim
-          gc:fillText(tr("(Vacio)", "(Empty)"), stripX + 4, ry + 8)
-        end
 
-        drawBtn(gc, saveR, tr("Guardar", "Save"), false, false)
-        drawBtn(gc, loadR, tr("Cargar", "Load"), false, false, entry and PAL.active or PAL.surface)
-        drawBtn(gc, delR, "x", false, false)
+          drawBtn(gc, saveR, tr("Guardar", "Save"), false, false)
+          drawBtn(gc, loadR, tr("Cargar", "Load"), false, false, entry and PAL.active or PAL.surface)
+          drawBtn(gc, delR, "x", false, false)
+        end
+      end
+
+      -- Barra de desplazamiento vertical para las 12 favoritas
+      local trackH = VISIBLE_ROWS * (rowH + 2) - 2
+      sbRect = Rectangle(bodyW + 2, 6, sbW, trackH)
+      gc.color = PAL.bar
+      gc:fillRect(sbRect)
+      gc.color = PAL.line
+      gc:strokeRect(sbRect)
+      local thumbH = math.max(20, math.floor(trackH * VISIBLE_ROWS / MAX_FAVS))
+      local thumbY = sbRect.y + math.floor((trackH - thumbH) * (scrollOff / math.max(1, maxScroll)))
+      gc.color = sbDrag and PAL.active or PAL.button
+      gc:fillRect(Rectangle(sbRect.x + 1, thumbY + 1, sbRect.width - 2, thumbH - 2))
+    end,
+    onmousedown=function(ev)
+      if sbRect and contains(ev.x, ev.y, sbRect) then
+        sbDrag = true
+        local t = clamp((ev.y - sbRect.y) / math.max(1, sbRect.height), 0, 1)
+        scrollOff = clamp(round(t * maxScroll), 0, maxScroll)
+        if favDlg then favDlg:repaint() end
+      end
+    end,
+    onmousemove=function(ev)
+      if sbDrag and sbRect then
+        local t = clamp((ev.y - sbRect.y) / math.max(1, sbRect.height), 0, 1)
+        local nxt = clamp(round(t * maxScroll), 0, maxScroll)
+        if nxt ~= scrollOff then
+          scrollOff = nxt
+          if favDlg then favDlg:repaint() end
+        end
       end
     end,
     onmouseup=function(ev)
-      for i = 1, 6 do
-        local z = zonesF[i]
+      if sbDrag then sbDrag = false; if favDlg then favDlg:repaint() end; return end
+      for _, z in ipairs(zonesF) do
         if z then
-          if contains(ev.x, ev.y, z.save) then saveSlot(i); return
-          elseif contains(ev.x, ev.y, z.load) then loadSlot(i); return
+          if contains(ev.x, ev.y, z.save) then saveSlot(z.slot); return
+          elseif contains(ev.x, ev.y, z.load) then loadSlot(z.slot); return
           elseif contains(ev.x, ev.y, z.del) then
-            pst.favorites[i] = nil
+            pst.favorites[z.slot] = nil
             F.savePrefs()
             if favDlg then favDlg:repaint() end
             return
           end
+        end
+      end
+    end,
+    onwheel=function(ev)
+      local d = ev.deltaY or 0
+      if d ~= 0 then
+        local nxt = clamp(scrollOff + (d > 0 and 1 or -1), 0, maxScroll)
+        if nxt ~= scrollOff then
+          scrollOff = nxt
+          if favDlg then favDlg:repaint() end
         end
       end
     end,
@@ -2750,12 +2824,12 @@ local TOOLTIP_INFO = {
   end,
   favAdd = function()
     return tr("+ Guardar en Favoritas", "+ Add to Favorites"), {
-      tr("Guarda la paleta actual en la siguiente ranura libre de Favoritas (1 a 6).", "Saves the current palette into the next free Favorites slot (1 to 6)."),
+      tr("Guarda la paleta actual en la siguiente ranura libre de Favoritas (1 a 12).", "Saves the current palette into the next free Favorites slot (1 to 12)."),
     }
   end,
   fav = function()
     return tr("Estrella (Paletas Favoritas)", "Star (Favorite Palettes)"), {
-      tr("Abre el gestor para ver, cargar o borrar tus 6 paletas favoritas.", "Opens the manager to view, load, or delete your 6 favorite palettes."),
+      tr("Abre el gestor con scroll para ver la gama completa, cargar o borrar tus 12 paletas favoritas.", "Opens the scrollable manager to view full strips, load, or delete your 12 favorite palettes."),
     }
   end,
   import = function()
@@ -3084,7 +3158,7 @@ function P.onPaint(ev)
     drawBtn(gc, fr, "", false, palHoverZone == "fav")
     drawStarIcon(gc, fr.x + math.floor(fr.width / 2), fr.y + math.floor(fr.height / 2), PAL.pinGold)
     local fCnt = 0
-    for i = 1, 6 do if pst.favorites and pst.favorites[i] then fCnt = fCnt + 1 end end
+    for i = 1, MAX_FAVS do if pst.favorites and pst.favorites[i] then fCnt = fCnt + 1 end end
     if fCnt > 0 then
       local cs = tostring(fCnt)
       local csz = gc:measureText(cs)
