@@ -867,11 +867,11 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local hasEarth  = famsMap.earth == true
   local hasViolet = famsMap.violet == true
   local prof = {
-    darkH  = first and (hasViolet and 278 or 262) or ((hasViolet and 266 or 252) + rnd() * 28),
-    lightH = first and 104   or (95 + rnd() * 20),
+    darkH  = first and (hasViolet and 290 or 262) or ((hasViolet and 276 or 252) + rnd() * 28),
+    lightH = first and (hasViolet and 92  or 104) or ((hasViolet and 86 or 95) + rnd() * 18),
     darkL  = first and 0.17  or (0.155 + rnd() * 0.035),
     lightL = first and 0.962 or (0.945 + rnd() * 0.025),
-    darkC  = first and 0.028 or (0.020 + rnd() * 0.024),
+    darkC  = first and (hasViolet and 0.036 or 0.028) or ((hasViolet and 0.028 or 0.020) + rnd() * 0.024),
     lightC = first and 0.034 or (0.022 + rnd() * 0.028),
     satMul = first and 1.0   or (0.82 + rnd() * 0.32),
   }
@@ -880,7 +880,13 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local d = FAM_ANCHORS[id]
     local jh = first and 0 or ((rnd() - 0.5) * 12)
     local jl = first and 0 or ((rnd() - 0.5) * 0.05)
-    fam[id] = {id=id, h=(d.h + jh) % 360, L=clamp(d.L + jl, 0.35, 0.9), C=d.C * prof.satMul}
+    -- Cuando Viol. esta activo, armoniza sutilmente azules hacia indigo (+10) y rojos hacia carmesi (-6)
+    local vShift = 0
+    if hasViolet then
+      if id == "blue" then vShift = 10
+      elseif id == "red" then vShift = -6 end
+    end
+    fam[id] = {id=id, h=(d.h + vShift + jh) % 360, L=clamp(d.L + jl, 0.35, 0.9), C=d.C * prof.satMul}
   end
 
   local cool, warm = {}, {}
@@ -1076,9 +1082,9 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     end
     local lastH = prev
     local endH = unwrapDown(prev, endPole.H)
-    -- Si el ultimo nodo es Rojo yendo al polo oscuro, curvar suave hacia carmesi/vino (~355) sin cruzar por azul/gris
+    -- Si el ultimo nodo es Rojo yendo al polo oscuro, curvar suave hacia carmesi/vino (mas berry si Viol. esta activo)
     if #famList > 0 and famList[#famList].id == "red" and endPole == dark then
-      endH = prev - 34
+      endH = prev - (hasViolet and 48 or 34)
     end
     keys[#keys + 1] = {L=endPole.L, C=endPole.C, H=endH}
     return keys
