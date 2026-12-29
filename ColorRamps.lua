@@ -474,7 +474,11 @@ local function serializeColors(list)
   return out
 end
 
-local DEFAULT_FAMS = {gray=true, earth=true, red=true, gold=true, green=true, cyan=false, blue=true, violet=true}
+local DEFAULT_FAMS = {
+  gray=true, earth=true, skin=false, olive=false,
+  gold=true, orange=false, red=true, pink=false,
+  green=true, cyan=false, blue=true, violet=true,
+}
 local savedPal = type(saved.pal) == "table" and saved.pal or {}
 local isPalV4 = (tonumber(savedPal.palVer) == 4)
 local initFams = {}
@@ -692,14 +696,21 @@ local TOOLS = {
 }
 
 local FAMILIES = {
-  {id="gray",   es="Gris",   en="Gray"},
-  {id="earth",  es="Tierra", en="Earth"},
-  {id="red",    es="Rojo",   en="Red"},
-  {id="gold",   es="Oro",    en="Gold"},
-  {id="green",  es="Verde",  en="Green"},
-  {id="cyan",   es="Agua",   en="Cyan"},
-  {id="blue",   es="Azul",   en="Blue"},
-  {id="violet", es="Viol.",  en="Viol."},
+  -- Fila 1: Organicos / Neutros
+  {id="gray",   es="Gris",    en="Gray"},
+  {id="earth",  es="Tierra",  en="Earth"},
+  {id="skin",   es="Piel",    en="Skin"},
+  {id="olive",  es="Oliva",   en="Moss"},
+  -- Fila 2: Calidos
+  {id="gold",   es="Oro",     en="Gold"},
+  {id="orange", es="Naranja", en="Orange"},
+  {id="red",    es="Rojo",    en="Red"},
+  {id="pink",   es="Rosa",    en="Pink"},
+  -- Fila 3: Frios
+  {id="green",  es="Verde",   en="Green"},
+  {id="cyan",   es="Agua",    en="Cyan"},
+  {id="blue",   es="Azul",    en="Blue"},
+  {id="violet", es="Viol.",   en="Viol."},
 }
 
 local function labInSrgb(L, a, b)
@@ -792,16 +803,20 @@ end
 --==============================================================================
 local FAM_ANCHORS = {
   red    = {h=27,  L=0.54, C=0.205},
+  orange = {h=54,  L=0.70, C=0.168},
   earth  = {h=48,  L=0.49, C=0.078},
+  skin   = {h=44,  L=0.73, C=0.088},
   gold   = {h=88,  L=0.82, C=0.155},
+  olive  = {h=124, L=0.58, C=0.085},
   green  = {h=140, L=0.70, C=0.165},
   cyan   = {h=195, L=0.68, C=0.115},
   blue   = {h=258, L=0.50, C=0.150},
   violet = {h=305, L=0.47, C=0.130},
+  pink   = {h=350, L=0.70, C=0.135},
 }
-local FAM_ORDER  = {"red", "earth", "gold", "green", "cyan", "blue", "violet"}
-local COOL_ORDER = {"blue", "cyan", "green"}    -- de oscuro a claro
-local WARM_ORDER = {"gold", "red"}              -- arco calido limpio (Tierra y Viol. van en ramas propias si conviven)
+local FAM_ORDER  = {"red", "orange", "earth", "skin", "gold", "olive", "green", "cyan", "blue", "violet", "pink"}
+local COOL_ORDER = {"blue", "cyan", "green"}       -- de oscuro a claro (Oliva va en rama propia si convive)
+local WARM_ORDER = {"gold", "orange", "red"}       -- arco calido limpio (Tierra, Piel, Rosa, Viol. en ramas propias si conviven)
 local DIRS4 = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
 
 local function seededRng(seed)
@@ -929,10 +944,13 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local first = (seed or 1) == 1
   local hasGray   = famsMap.gray == true
   local hasEarth  = famsMap.earth == true
+  local hasSkin   = famsMap.skin == true
+  local hasOlive  = famsMap.olive == true
+  local hasPink   = famsMap.pink == true
   local hasViolet = famsMap.violet == true
   local prof = {
     darkH  = first and (hasViolet and 290 or 262) or ((hasViolet and 276 or 252) + rnd() * 28),
-    lightH = first and (hasViolet and 92  or 104) or ((hasViolet and 86 or 95) + rnd() * 18),
+    lightH = first and ((hasViolet or hasPink) and 92 or 104) or (((hasViolet or hasPink) and 86 or 95) + rnd() * 18),
     darkL  = first and 0.17  or (0.155 + rnd() * 0.035),
     lightL = first and 0.962 or (0.945 + rnd() * 0.025),
     darkC  = first and (hasViolet and 0.036 or 0.028) or ((hasViolet and 0.028 or 0.020) + rnd() * 0.024),
@@ -956,9 +974,15 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local cool, warm = {}, {}
   for _, id in ipairs(COOL_ORDER) do if famsMap[id] then cool[#cool + 1] = fam[id] end end
   for _, id in ipairs(WARM_ORDER) do if famsMap[id] then warm[#warm + 1] = fam[id] end end
-  -- Si Tierra o Viol. conviven con otros calidos, van en ramas independientes para no robar/enlodar Oro, Naranja ni Rojo!
+  -- Ramas independientes para organicos/especiales cuando conviven con familias cromáticas principales
+  local oliveSeparate  = hasOlive and (#cool > 0)
+  if hasOlive and #cool == 0 then cool[#cool + 1] = fam.olive end
   local earthSeparate  = hasEarth and (#warm > 0)
   if hasEarth and #warm == 0 then warm[#warm + 1] = fam.earth end
+  local skinSeparate   = hasSkin and (#warm > 0)
+  if hasSkin and #warm == 0 then warm[#warm + 1] = fam.skin end
+  local pinkSeparate   = hasPink and (#warm > 0)
+  if hasPink and #warm == 0 then warm[#warm + 1] = fam.pink end
   local violetSeparate = hasViolet and (#warm > 0)
   if hasViolet and #warm == 0 then warm[#warm + 1] = fam.violet end
   local nChrom = #cool + #warm
@@ -1005,8 +1029,11 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local list = {}
     if hasGray then list[#list + 1] = {id="gray"} end
     for _, f in ipairs(cool) do list[#list + 1] = f end
+    if oliveSeparate then list[#list + 1] = fam.olive end
     for _, f in ipairs(warm) do list[#list + 1] = f end
     if earthSeparate then list[#list + 1] = fam.earth end
+    if skinSeparate then list[#list + 1] = fam.skin end
+    if pinkSeparate then list[#list + 1] = fam.pink end
     if violetSeparate then list[#list + 1] = fam.violet end
     if #list == 0 then list[1] = {id="gray"} end
     while #list > N do table.remove(list) end
@@ -1111,10 +1138,10 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     return independent()
   end
 
-  -- Reservar espacio para ramas independientes de Tierra (cafe) y Viol. cuando conviven con otros calidos
-  local minBranchReserve = 0
-  if earthSeparate and N >= 14 then minBranchReserve = minBranchReserve + 3 end
-  if violetSeparate and N >= 18 then minBranchReserve = minBranchReserve + 3 end
+  -- Reservar espacio para ramas independientes (Tierra, Piel, Oliva, Rosa, Viol.) cuando conviven con otras familias
+  local sepCount = (earthSeparate and 1 or 0) + (skinSeparate and 1 or 0) + (oliveSeparate and 1 or 0)
+    + (pinkSeparate and 1 or 0) + (violetSeparate and 1 or 0)
+  local minBranchReserve = (N >= 14 and sepCount > 0) and math.min(sepCount * 3, math.floor(N * 0.42)) or 0
   while ringSize() > (N - minBranchReserve) and (N - minBranchReserve) >= 8 do
     if kA > kMin and kA >= kB then kA = kA - 1
     elseif kB > kMin then kB = kB - 1
@@ -1212,10 +1239,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     data.gray = cols
   end
 
-  -- Ramas independientes:
-  -- Prioridad #1: Tierra (cafe) en su propia rama limpia cuando convive con Oro/Rojo.
-  -- Prioridad #2: Viol. en su propia rama contenida (no roba tonos a rojos, naranjas ni cafes).
-  -- Prioridad #3: Verde bosque oscuro curvando hacia azules oscuros / polo oscuro.
+  -- Ramas independientes: Tierra, Piel, Rosa, Viol., Oliva y Verde bosque oscuro
   if branchTotal > 0 then
     local fams = {}
     local hasGreen, hasBlueOrCyan = false, false
@@ -1226,7 +1250,10 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local needDarkForest = hasGreen and hasBlueOrCyan
 
     if earthSeparate then fams[#fams + 1] = fam.earth end
+    if skinSeparate then fams[#fams + 1] = fam.skin end
+    if pinkSeparate then fams[#fams + 1] = fam.pink end
     if violetSeparate then fams[#fams + 1] = fam.violet end
+    if oliveSeparate then fams[#fams + 1] = fam.olive end
     if needDarkForest then
       for _, f in ipairs(cool) do if f.id == "green" then fams[#fams + 1] = f end end
     end
@@ -1238,7 +1265,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     for pass = 1, 4 do
       for _, f in ipairs(fams) do slots[#slots + 1] = {f=f, pass=pass} end
     end
-    local minNeeded = math.max(#fams, (earthSeparate and 1 or 0) + (violetSeparate and 1 or 0) + (needDarkForest and 1 or 0))
+    local minNeeded = math.max(#fams, sepCount + (needDarkForest and 1 or 0))
     local nb = clamp(math.max(math.ceil(branchTotal / 3), math.min(minNeeded, math.floor(branchTotal / 2))), 1, #slots)
     while nb < #slots and math.ceil(branchTotal / nb) > 9 do nb = nb + 1 end
     local per, extra = branchTotal // nb, branchTotal % nb
@@ -1249,34 +1276,40 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
       local n = per + ((b <= extra) and 1 or 0)
       if n > 0 then
         local isEarthBrown  = (sl.f.id == "earth" and sl.pass == 1 and earthSeparate)
+        local isSkinTone    = (sl.f.id == "skin" and sl.pass == 1 and skinSeparate)
+        local isOliveMoss   = (sl.f.id == "olive" and sl.pass == 1 and oliveSeparate)
+        local isPinkRose    = (sl.f.id == "pink" and sl.pass == 1 and pinkSeparate)
         local isVioletClean = (sl.f.id == "violet" and sl.pass == 1 and violetSeparate)
         local isDarkForest  = (sl.f.id == "green" and sl.pass == 1 and needDarkForest)
+        local isSpecial = isEarthBrown or isSkinTone or isOliveMoss or isPinkRose or isVioletClean or isDarkForest
         local node = data.famNode[sl.f.id]
-        if isEarthBrown then
-          -- Anclar la rama de cafes en el lado calido claro (Oro o inicio del arco calido)
+        if isEarthBrown or isSkinTone then
           node = data.famNode.gold or ((B > 0) and {route="warm", idx=1} or {route="cool", idx=math.max(1, #data.cool)})
+        elseif isOliveMoss then
+          node = data.famNode.green or ((A > 0) and {route="cool", idx=math.max(1, #data.cool)} or {route="warm", idx=1})
+        elseif isPinkRose then
+          node = data.famNode.red or ((B > 0) and {route="warm", idx=math.max(1, #data.warm // 2)} or {route="cool", idx=1})
         elseif isVioletClean then
-          -- Anclar la rama de violetas en el extremo oscuro (azul oscuro o rojo oscuro) sin invadir naranjas ni cafes
           node = (A > 0) and {route="cool", idx=1} or ((B > 0) and {route="warm", idx=#data.warm} or nil)
         end
         local route = node and node.route or ((A > 0) and "cool" or "warm")
         local list = data[route]
         local idx = node and node.idx or math.max(1, #list // 2)
-        if not isEarthBrown and not isVioletClean then
+        if not isSpecial then
           if sl.pass == 3 then idx = idx - 2 elseif sl.pass == 4 then idx = idx + 2 end
         end
         idx = clamp(idx, 1, #list)
         local nodeCol = list[idx]
         local L0, C0, H0 = colorLch(nodeCol)
-        local towardDark = (isDarkForest or isEarthBrown) and true or (isVioletClean and false or (L0 >= 0.60))
-        if not isDarkForest and not isEarthBrown and not isVioletClean and (sl.pass == 2 or sl.pass == 4) then towardDark = not towardDark end
+        local towardDark = (isDarkForest or isEarthBrown or isSkinTone or isOliveMoss) and true
+          or ((isVioletClean or isPinkRose) and false or (L0 >= 0.60))
+        if not isSpecial and (sl.pass == 2 or sl.pass == 4) then towardDark = not towardDark end
         local pole = towardDark and dark or light
         local dh = ((pole.H - H0 + 540) % 360) - 180
         local endL = towardDark and (pole.L + 0.04) or (pole.L - 0.04)
         local cm = isDarkForest and 0.72 or (isEarthBrown and 0.50 or chromaByPass[sl.pass])
         local keys
         if isDarkForest then
-          -- Rama de verde bosque oscuro que conecta hacia los tonos oscuros azulosos y el polo oscuro
           local midH = shiftTowardHue(H0, 168, 24)
           local darkBlueH = (dark.H >= 195 and dark.H <= 275) and dark.H or 236
           local endH = shiftTowardHue(midH, darkBlueH, 74)
@@ -1286,32 +1319,53 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
             {L=pole.L + 0.03, C=math.max(pole.C, C0 * 0.44), H=endH},
           }
         elseif isEarthBrown then
-          -- Rama independiente de cafes/tierra con mas margen claro (arena/beige claro -> cafe medio -> chocolate oscuro)
           local ef = fam.earth
           keys = {
             {L=math.min(0.84, math.max(0.72, L0 - 0.03)), C=math.min(0.086, ef.C * 1.02), H=ef.h + 16},
             {L=ef.L + 0.02, C=ef.C, H=ef.h},
             {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
           }
+        elseif isSkinTone then
+          -- Piel: crema-durazno claro -> piel calida media -> sombra rosada/terracota
+          local sf = fam.skin
+          keys = {
+            {L=0.87, C=sf.C * 0.76, H=sf.h + 14},
+            {L=sf.L, C=sf.C, H=sf.h},
+            {L=0.45, C=sf.C * 0.92, H=sf.h - 18},
+          }
+        elseif isOliveMoss then
+          -- Oliva/Musgo: salvia clara -> musgo natural -> oliva bosque oscuro
+          local of = fam.olive
+          keys = {
+            {L=0.77, C=of.C * 0.88, H=of.h - 8},
+            {L=of.L, C=of.C, H=of.h},
+            {L=0.29, C=of.C * 0.65, H=of.h + 16},
+          }
+        elseif isPinkRose then
+          -- Rosa: sombra mora/frambuesa -> rosa vivo -> rosa pastel/sakura
+          local pf = fam.pink
+          keys = {
+            {L=0.40, C=pf.C * 0.86, H=(pf.h - 16) % 360},
+            {L=pf.L, C=pf.C, H=pf.h},
+            {L=0.87, C=pf.C * 0.60, H=(pf.h + 8) % 360},
+          }
         elseif isVioletClean then
-          -- Rama de violetas armonizada con la paleta que florece hacia rosado/rosa claro en las luces
+          -- Violeta armonizado (si Rosa ya esta aparte, conserva acento lila-orquidea; si no, florece hacia rosado)
           local vf = fam.violet
-          local hasWarmChrom = (famsMap.red == true or famsMap.gold == true)
+          local hasWarmChrom = (famsMap.red == true or famsMap.gold == true or famsMap.orange == true)
           local deepH = shiftTowardHue((vf.h - 12) % 360, dark.H, 18)
           local midH  = (vf.h + 12) % 360
-          local pinkH = hasWarmChrom and 354 or 346
+          local pinkH = hasPink and 326 or (hasWarmChrom and 354 or 346)
           keys = {
             {L=0.28, C=vf.C * 0.72, H=deepH},
             {L=0.52, C=vf.C * 0.96, H=midH},
             {L=0.83, C=vf.C * 0.72, H=pinkH},
           }
         else
-          -- Limitar el giro de matiz en ramas genericas para NO cruzar por familias no elegidas (ej. Oro->Oscuro por verde!)
           local maxStepH
           if math.abs(dh) <= 75 then
             maxStepH = dh * 0.35
           elseif towardDark and H0 >= 45 and H0 <= 115 then
-            -- Amarillo/Oro al oscurecer baja hacia ocre/ambar calido (-22), nunca hacia verde (+78)
             maxStepH = -22
           else
             maxStepH = clamp(dh, -20, 20)
@@ -1325,14 +1379,23 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         end
         local pts, cum = buildFinePath(keys)
         local total = cum[#cum]
-        local stepB = (isDarkForest or isEarthBrown or isVioletClean) and (total / n) or math.min(total / n, ringStep)
+        local stepB = isSpecial and (total / n) or math.min(total / n, ringStep)
         local cols = {}
-        local startY = isEarthBrown and math.min(214, math.max(185, C.luma(nodeCol) - 10))
-          or (isVioletClean and math.max(darkY + 24, C.luma(nodeCol) + 10) or C.luma(nodeCol))
-        local yStep = isDarkForest and 44 or (isEarthBrown and 44 or (isVioletClean and 46 or 22))
+        local startY
+        if isEarthBrown then startY = math.min(214, math.max(185, C.luma(nodeCol) - 10))
+        elseif isSkinTone then startY = math.min(224, lightY - 10)
+        elseif isOliveMoss then startY = math.min(198, lightY - 22)
+        elseif isPinkRose then startY = math.max(darkY + 42, 74)
+        elseif isVioletClean then startY = math.max(darkY + 24, C.luma(nodeCol) + 10)
+        else startY = C.luma(nodeCol) end
+        local yStep = isDarkForest and 44 or ((isEarthBrown or isOliveMoss) and 44 or (isSkinTone and 38 or ((isVioletClean or isPinkRose) and 46 or 22)))
         local targetEndY
         if isDarkForest then
           targetEndY = math.max(darkY + 14, math.min(startY - n * yStep, 58))
+        elseif isSkinTone then
+          targetEndY = math.max(darkY + 52, math.min(startY - n * yStep, 118))
+        elseif isPinkRose then
+          targetEndY = math.min(lightY - 8, math.max(startY + n * yStep, 206))
         elseif isVioletClean then
           targetEndY = math.min(lightY - 10, math.max(startY + n * yStep, 186))
         elseif towardDark then
@@ -1950,7 +2013,7 @@ function P.randomizeWild()
   P.pushUndo()
 
   local function rInt(lo, hi) return math.random(lo, hi) end
-  local chromIds = {"earth", "red", "gold", "green", "cyan", "blue", "violet"}
+  local chromIds = {"earth", "skin", "olive", "gold", "orange", "red", "pink", "green", "cyan", "blue", "violet"}
   local archetypes = {
     -- 1. Duotono + gris
     function()
@@ -2835,7 +2898,7 @@ local mainTooltipVisible = false
 
 function P.requiredSize()
   local reqW = PAL_MIN_W
-  local gridTop = 80
+  local gridTop = 97
   local slidersTop = gridTop + GRID_H + 5
   local nSliders = (state.pal.tool == "bridge") and 6 or 5
   local reqH = slidersTop + nSliders * 16 + 24
@@ -2906,18 +2969,18 @@ function P.ensureLayout(w, h)
     }
   end
 
-  -- Fila 4: 4 herramientas directas sobre la red
+  -- Fila 5: 4 herramientas directas sobre la red
   local toolW = math.floor((PAL_MIN_W - 6 - 6) / 4)
   for idx, td in ipairs(TOOLS) do
     local tx = 3 + (idx - 1) * (toolW + 2)
     palZones.tools[#palZones.tools + 1] = {
       id=td.id, label=tr(td.es, td.en),
-      rect=Rectangle(tx, 60, toolW, 16),
+      rect=Rectangle(tx, 77, toolW, 16),
     }
   end
 
   -- Cuadricula visual 18x11 de cuadros fijos 16x16 px + barra lateral derecha limpia ([+] arriba de [★ estrella])
-  local gridTop = 80
+  local gridTop = 97
   palZones.gridRect = Rectangle(3, gridTop, GRID_W, GRID_H)
   local fx = 3 + GRID_W + 3
   local fw = FAV_BAR_W - 3
