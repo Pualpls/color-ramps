@@ -2514,40 +2514,44 @@ function P.randomizeWild()
       local b = chromIds[rInt(1, #chromIds)]
       while b == a do b = chromIds[rInt(1, #chromIds)] end
       f[a], f[b] = true, true
-      return rInt(8, 18), f, rInt(75, 128), rInt(82, 122), rInt(25, 85), (rInt(1, 100) <= 55) and rInt(-180, 180) or 0
+      return rInt(8, 18), f, rInt(84, 114), rInt(90, 108), rInt(25, 85), (rInt(1, 100) <= 45) and rInt(-14, 14) or 0
     end,
     -- 2. Pastel suave
     function()
       local f = {gray=true}
       local k = rInt(3, 5)
       for _ = 1, k do f[chromIds[rInt(1, #chromIds)]] = true end
-      return rInt(10, 26), f, rInt(42, 76), rInt(62, 92), rInt(30, 80), (rInt(1, 100) <= 50) and rInt(-180, 180) or 0
+      return rInt(10, 26), f, rInt(64, 86), rInt(86, 100), rInt(30, 80), (rInt(1, 100) <= 40) and rInt(-12, 12) or 0
     end,
     -- 3. Retro vibrante
     function()
       local f = {gray=(rInt(1, 100) <= 60)}
       local k = rInt(4, 6)
       for _ = 1, k do f[chromIds[rInt(1, #chromIds)]] = true end
-      return rInt(12, 32), f, rInt(112, 148), rInt(96, 126), rInt(40, 90), (rInt(1, 100) <= 65) and rInt(-180, 180) or 0
+      return rInt(12, 32), f, rInt(100, 122), rInt(96, 110), rInt(40, 90), (rInt(1, 100) <= 45) and rInt(-14, 14) or 0
     end,
     -- 4. Bosque y tierra
     function()
       local f = {gray=(rInt(1, 100) <= 70), green=true, earth=true, gold=(rInt(1, 100) <= 80)}
       if rInt(1, 100) <= 75 then f.blue = true else f.cyan = true end
+      if rInt(1, 100) <= 45 then f.olive = true end
       if rInt(1, 100) <= 40 then f.red = true end
-      return rInt(14, 30), f, rInt(68, 112), rInt(84, 118), rInt(45, 85), rInt(-22, 22)
+      return rInt(14, 30), f, rInt(80, 110), rInt(92, 108), rInt(35, 80), rInt(-12, 12)
     end,
     -- 5. Nocturno / Fantasia fria
     function()
       local f = {gray=(rInt(1, 100) <= 60), blue=true, violet=true, cyan=(rInt(1, 100) <= 80)}
+      if rInt(1, 100) <= 45 then f.indigo = true end
+      if rInt(1, 100) <= 45 then f.lilac = true end
       if rInt(1, 100) <= 55 then f.gold = true end
-      if rInt(1, 100) <= 35 then f.red = true end
-      return rInt(10, 28), f, rInt(82, 136), rInt(90, 125), rInt(35, 85), rInt(-35, 35)
+      return rInt(10, 28), f, rInt(86, 116), rInt(94, 110), rInt(35, 80), rInt(-14, 14)
     end,
     -- 6. Calido / Atardecer / Volcanico
     function()
       local f = {gray=(rInt(1, 100) <= 50), gold=true, red=true, earth=(rInt(1, 100) <= 75), violet=(rInt(1, 100) <= 70)}
-      return rInt(10, 26), f, rInt(80, 134), rInt(86, 122), rInt(30, 85), rInt(-28, 28)
+      if rInt(1, 100) <= 50 then f.orange = true end
+      if rInt(1, 100) <= 40 then f.coral = true end
+      return rInt(10, 26), f, rInt(86, 116), rInt(92, 108), rInt(30, 80), rInt(-12, 12)
     end,
     -- 7. Monocromo / Analogo compacto
     function()
@@ -2555,15 +2559,15 @@ function P.randomizeWild()
       local idx = rInt(1, #chromIds)
       f[chromIds[idx]] = true
       if rInt(1, 100) <= 65 then f[chromIds[(idx % #chromIds) + 1]] = true end
-      return rInt(6, 16), f, rInt(60, 125), rInt(78, 120), rInt(20, 85), rInt(-180, 180)
+      return rInt(6, 16), f, rInt(82, 114), rInt(90, 108), rInt(20, 85), (rInt(1, 100) <= 45) and rInt(-14, 14) or 0
     end,
     -- 8. Completa variada (hasta 34 colores)
     function()
       local f = {gray=(rInt(1, 100) <= 85)}
       for _, id in ipairs(chromIds) do
-        if rInt(1, 100) <= 72 then f[id] = true end
+        if rInt(1, 100) <= 45 then f[id] = true end
       end
-      return rInt(18, 34), f, rInt(58, 138), rInt(74, 122), rInt(25, 90), (rInt(1, 100) <= 55) and rInt(-180, 180) or 0
+      return rInt(18, 34), f, rInt(82, 114), rInt(90, 108), rInt(25, 85), (rInt(1, 100) <= 40) and rInt(-14, 14) or 0
     end,
   }
 
