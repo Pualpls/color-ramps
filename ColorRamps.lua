@@ -1108,31 +1108,62 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
 
   local seen = {}
   local seenLabs = {}
-  -- Distancia perceptual minima dinamica para eliminar duplicidades visuales
-  local minDist = (N <= 24) and 0.044 or ((N <= 40) and 0.036 or 0.026)
+  -- Distancia perceptual minima estricta para pixel art (evita tonos casi repetidos incluso con 20 familias)
+  local minDist = (N <= 16) and 0.072 or ((N <= 28) and 0.060 or ((N <= 44) and 0.050 or 0.040))
   local minDistSq = minDist * minDist
-  local function isTooClose(col, k)
-    if seen[k] then return true end
-    local L, a, b = C.rgbToLab(col)
+  local function nearestDistSq(L, a, b)
+    local best = math.huge
     for i = 1, #seenLabs do
       local s = seenLabs[i]
       local dL, da, db = L - s[1], a - s[2], b - s[3]
-      if (dL * dL + da * da + db * db) < minDistSq then return true end
+      local d2 = dL * dL + da * da + db * db
+      if d2 < best then best = d2 end
     end
-    return false
+    return best
+  end
+  local function isTooClose(col, k)
+    if seen[k] then return true end
+    local L, a, b = C.rgbToLab(col)
+    return nearestDistSq(L, a, b) < minDistSq
   end
   local function uniq(col)
     local k = C.rgbKey(col)
-    local tries = 0
-    while isTooClose(col, k) and tries < 60 do
-      tries = tries + 1
-      local L, a, b = C.rgbToLab(col)
-      local dir = (tries % 2 == 1) and 1 or -1
-      local stepL = 0.010 * math.ceil(tries / 2)
-      local ang = (tries > 16) and (dir * 0.08 * math.ceil((tries - 16) / 2)) or 0
-      local cs, sn = math.cos(ang), math.sin(ang)
-      col = gamutLabColor(clamp(L + dir * stepL, 0.03, 0.99), a * cs - b * sn, a * sn + b * cs, 1.0)
-      k = C.rgbKey(col)
+    if isTooClose(col, k) then
+      local L0, a0, b0 = C.rgbToLab(col)
+      local C0 = math.sqrt(a0 * a0 + b0 * b0)
+      local bestCol, bestK, bestD2 = col, k, nearestDistSq(L0, a0, b0)
+      local found = false
+      -- Busqueda radial estructurada alrededor del color original (luz + croma + matiz) sin derivar a ciegas
+      local dLs = {0, 0.032, -0.032, 0.058, -0.058, 0.088, -0.088, 0.120, -0.120}
+      local cMuls = (C0 < 0.04) and {1.0, 1.55, 0.45, 2.20} or {1.0, 1.24, 0.74, 1.48, 0.52}
+      local hDegs = {0, 14, -14, 28, -28, 45, -45}
+      for _, hDeg in ipairs(hDegs) do
+        local rad = math.rad(hDeg)
+        local cs, sn = math.cos(rad), math.sin(rad)
+        local ra, rb = a0 * cs - b0 * sn, a0 * sn + b0 * cs
+        for _, cm in ipairs(cMuls) do
+          local ca, cb = ra * cm, rb * cm
+          for _, dL in ipairs(dLs) do
+            if not (hDeg == 0 and cm == 1.0 and dL == 0) then
+              local cand = gamutLabColor(clamp(L0 + dL, 0.04, 0.985), ca, cb, 1.0)
+              local ck = C.rgbKey(cand)
+              if not seen[ck] then
+                local cL, cA, cB = C.rgbToLab(cand)
+                local d2 = nearestDistSq(cL, cA, cB)
+                if d2 >= minDistSq then
+                  col, k, found = cand, ck, true
+                  break
+                elseif d2 > bestD2 then
+                  bestCol, bestK, bestD2 = cand, ck, d2
+                end
+              end
+            end
+          end
+          if found then break end
+        end
+        if found then break end
+      end
+      if not found then col, k = bestCol, bestK end
     end
     seen[k] = true
     local L, a, b = C.rgbToLab(col)
@@ -3632,7 +3663,7 @@ function P.onPaint(ev)
         elseif hovLab and rk ~= hovKey then
           local cL, ca, cb = C.rgbToLab(col)
           local dL, da, db = cL - hovLab[1], ca - hovLab[2], cb - hovLab[3]
-          if (dL * dL + da * da + db * db) < (0.035 * 0.035) then
+          if (dL * dL + da * da + db * db) < (0.048 * 0.048) then
             nearDupRects[#nearDupRects + 1] = cRect
           end
         end
