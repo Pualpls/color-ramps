@@ -946,15 +946,19 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local hasEarth  = famsMap.earth == true
   local hasSkin   = famsMap.skin == true
   local hasOlive  = famsMap.olive == true
+  local hasOrange = famsMap.orange == true
   local hasPink   = famsMap.pink == true
   local hasViolet = famsMap.violet == true
   local prof = {
-    darkH  = first and (hasViolet and 290 or 262) or ((hasViolet and 276 or 252) + rnd() * 28),
-    lightH = first and ((hasViolet or hasPink) and 92 or 104) or (((hasViolet or hasPink) and 86 or 95) + rnd() * 18),
+    darkH  = first and (hasViolet and 290 or (hasPink and 274 or (hasOlive and 246 or 262)))
+             or ((hasViolet and 276 or (hasPink and 264 or (hasOlive and 238 or 252))) + rnd() * 28),
+    lightH = first and (hasPink and 82 or (hasSkin and 88 or (hasViolet and 92 or (hasOrange and 95 or (hasOlive and 110 or 104)))))
+             or ((hasPink and 76 or (hasSkin and 82 or (hasViolet and 86 or (hasOrange and 89 or (hasOlive and 102 or 95))))) + rnd() * 18),
     darkL  = first and 0.17  or (0.155 + rnd() * 0.035),
     lightL = first and 0.962 or (0.945 + rnd() * 0.025),
-    darkC  = first and (hasViolet and 0.036 or 0.028) or ((hasViolet and 0.028 or 0.020) + rnd() * 0.024),
-    lightC = first and 0.034 or (0.022 + rnd() * 0.028),
+    darkC  = first and (hasViolet and 0.036 or (hasPink and 0.032 or 0.028))
+             or ((hasViolet and 0.028 or (hasPink and 0.024 or 0.020)) + rnd() * 0.024),
+    lightC = first and ((hasSkin or hasPink) and 0.038 or 0.034) or (0.022 + rnd() * 0.028),
     satMul = first and 1.0   or (0.82 + rnd() * 0.32),
   }
   local fam = {}
@@ -962,13 +966,34 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local d = FAM_ANCHORS[id]
     local jh = first and 0 or ((rnd() - 0.5) * 12)
     local jl = first and 0 or ((rnd() - 0.5) * 0.05)
-    -- Cuando Viol. esta activo, armoniza sutilmente azules hacia indigo (+10) y rojos hacia carmesi (-6)
-    local vShift = 0
+    -- Influencia armonica entre familias: Viol., Oliva, Piel, Naranja y Rosa tinen sutilmente al resto
+    local hShift, cMul = 0, 1.0
     if hasViolet then
-      if id == "blue" then vShift = 10
-      elseif id == "red" then vShift = -6 end
+      if id == "blue" then hShift = hShift + 10
+      elseif id == "red" then hShift = hShift - 6 end
     end
-    fam[id] = {id=id, h=(d.h + vShift + jh) % 360, L=clamp(d.L + jl, 0.35, 0.9), C=d.C * prof.satMul}
+    if hasOlive then
+      if id == "green" then hShift = hShift - 14; cMul = cMul * 0.86
+      elseif id == "gold" then hShift = hShift - 6; cMul = cMul * 0.92
+      elseif id == "earth" then hShift = hShift + 7
+      elseif id == "cyan" then hShift = hShift - 8; cMul = cMul * 0.92 end
+    end
+    if hasSkin then
+      if id == "earth" then hShift = hShift - 6; cMul = cMul * 0.94
+      elseif id == "red" then hShift = hShift + 5; cMul = cMul * 0.95
+      elseif id == "gold" then hShift = hShift - 8; cMul = cMul * 0.94 end
+    end
+    if hasOrange then
+      if id == "gold" then hShift = hShift - 10
+      elseif id == "red" then hShift = hShift + 8
+      elseif id == "earth" then hShift = hShift - 7 end
+    end
+    if hasPink then
+      if id == "red" then hShift = hShift - 10
+      elseif id == "violet" then hShift = hShift + 12
+      elseif id == "blue" then hShift = hShift + 6 end
+    end
+    fam[id] = {id=id, h=(d.h + hShift + jh) % 360, L=clamp(d.L + jl, 0.35, 0.9), C=d.C * prof.satMul * cMul}
   end
 
   local cool, warm = {}, {}
@@ -1138,10 +1163,12 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     return independent()
   end
 
-  -- Reservar espacio para ramas independientes (Tierra, Piel, Oliva, Rosa, Viol.) cuando conviven con otras familias
-  local sepCount = (earthSeparate and 1 or 0) + (skinSeparate and 1 or 0) + (oliveSeparate and 1 or 0)
-    + (pinkSeparate and 1 or 0) + (violetSeparate and 1 or 0)
-  local minBranchReserve = (N >= 14 and sepCount > 0) and math.min(sepCount * 3, math.floor(N * 0.42)) or 0
+  -- Reservar espacio moderado para ramas independientes: Tierra/Viol. (3), acentos Piel/Oliva/Rosa (2) para no invadir
+  local coreSep   = (earthSeparate and 1 or 0) + (violetSeparate and 1 or 0)
+  local accentSep = (skinSeparate and 1 or 0) + (oliveSeparate and 1 or 0) + (pinkSeparate and 1 or 0)
+  local sepCount  = coreSep + accentSep
+  local wantRes   = coreSep * 3 + accentSep * 2
+  local minBranchReserve = (N >= 14 and sepCount > 0) and math.min(wantRes, math.floor(N * 0.30)) or 0
   while ringSize() > (N - minBranchReserve) and (N - minBranchReserve) >= 8 do
     if kA > kMin and kA >= kB then kA = kA - 1
     elseif kB > kMin then kB = kB - 1
@@ -1250,13 +1277,13 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local needDarkForest = hasGreen and hasBlueOrCyan
 
     if earthSeparate then fams[#fams + 1] = fam.earth end
-    if skinSeparate then fams[#fams + 1] = fam.skin end
-    if pinkSeparate then fams[#fams + 1] = fam.pink end
     if violetSeparate then fams[#fams + 1] = fam.violet end
-    if oliveSeparate then fams[#fams + 1] = fam.olive end
     if needDarkForest then
       for _, f in ipairs(cool) do if f.id == "green" then fams[#fams + 1] = f end end
     end
+    if skinSeparate then fams[#fams + 1] = fam.skin end
+    if oliveSeparate then fams[#fams + 1] = fam.olive end
+    if pinkSeparate then fams[#fams + 1] = fam.pink end
     for _, f in ipairs(cool) do
       if not (needDarkForest and f.id == "green") then fams[#fams + 1] = f end
     end
@@ -1268,12 +1295,46 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local minNeeded = math.max(#fams, sepCount + (needDarkForest and 1 or 0))
     local nb = clamp(math.max(math.ceil(branchTotal / 3), math.min(minNeeded, math.floor(branchTotal / 2))), 1, #slots)
     while nb < #slots and math.ceil(branchTotal / nb) > 9 do nb = nb + 1 end
+    -- Reparto ponderado: acentos (Piel/Oliva/Rosa) reciben maximo 2 colores (3 si N >= 28) para ser sutiles y no invasivos
+    local counts = {}
     local per, extra = branchTotal // nb, branchTotal % nb
+    for b = 1, nb do counts[b] = per + ((b <= extra) and 1 or 0) end
+    local accentCap = (N >= 28) and 3 or 2
+    local overflow = 0
+    local isAccSlot = {}
+    for b = 1, nb do
+      local fid = slots[b].f.id
+      isAccSlot[b] = (fid == "skin" or fid == "olive" or fid == "pink")
+      if isAccSlot[b] and counts[b] > accentCap then
+        overflow = overflow + (counts[b] - accentCap)
+        counts[b] = accentCap
+      end
+    end
+    if overflow > 0 then
+      local nonAcc = {}
+      for b = 1, nb do if not isAccSlot[b] then nonAcc[#nonAcc + 1] = b end end
+      if #nonAcc > 0 then
+        local idxR = 1
+        while overflow > 0 do
+          local bi = nonAcc[idxR]
+          counts[bi] = counts[bi] + 1
+          overflow = overflow - 1
+          idxR = (idxR % #nonAcc) + 1
+        end
+      else
+        local idxR = 1
+        while overflow > 0 do
+          counts[idxR] = counts[idxR] + 1
+          overflow = overflow - 1
+          idxR = (idxR % nb) + 1
+        end
+      end
+    end
     local chromaByPass = {0.54, 0.55, 0.78, 0.34}
     local driftByPass = {0, 0, 14, -14}
     for b = 1, nb do
       local sl = slots[b]
-      local n = per + ((b <= extra) and 1 or 0)
+      local n = counts[b]
       if n > 0 then
         local isEarthBrown  = (sl.f.id == "earth" and sl.pass == 1 and earthSeparate)
         local isSkinTone    = (sl.f.id == "skin" and sl.pass == 1 and skinSeparate)
@@ -1326,28 +1387,31 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
             {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
           }
         elseif isSkinTone then
-          -- Piel: crema-durazno claro -> piel calida media -> sombra rosada/terracota
+          -- Piel sutil conectada al nodo padre: se funde desde la luz/calido vecino hacia durazno-terracota suave
           local sf = fam.skin
+          local hStart = shiftTowardHue(H0, sf.h + 10, 32)
           keys = {
-            {L=0.87, C=sf.C * 0.76, H=sf.h + 14},
-            {L=sf.L, C=sf.C, H=sf.h},
-            {L=0.45, C=sf.C * 0.92, H=sf.h - 18},
+            {L=math.min(0.86, math.max(0.74, L0)), C=C.lerp(C0, sf.C * 0.74, 0.65), H=hStart},
+            {L=sf.L, C=sf.C * 0.92, H=sf.h},
+            {L=0.48, C=sf.C * 0.85, H=sf.h - 14},
           }
         elseif isOliveMoss then
-          -- Oliva/Musgo: salvia clara -> musgo natural -> oliva bosque oscuro
+          -- Oliva/Musgo sutil conectado al nodo verde/frio vecino: deriva organicamente hacia musgo oscuro
           local of = fam.olive
+          local hStart = shiftTowardHue(H0, of.h, 28)
           keys = {
-            {L=0.77, C=of.C * 0.88, H=of.h - 8},
-            {L=of.L, C=of.C, H=of.h},
-            {L=0.29, C=of.C * 0.65, H=of.h + 16},
+            {L=math.min(0.76, math.max(0.60, L0 - 0.04)), C=C.lerp(C0, of.C * 0.86, 0.65), H=hStart},
+            {L=of.L, C=of.C * 0.92, H=of.h},
+            {L=0.31, C=of.C * 0.62, H=of.h + 14},
           }
         elseif isPinkRose then
-          -- Rosa: sombra mora/frambuesa -> rosa vivo -> rosa pastel/sakura
+          -- Rosa sutil conectado al nodo rojo/violeta vecino: acento frambuesa -> rosa pastel sin invadir
           local pf = fam.pink
+          local hStart = shiftTowardHue(H0, pf.h, 30)
           keys = {
-            {L=0.40, C=pf.C * 0.86, H=(pf.h - 16) % 360},
-            {L=pf.L, C=pf.C, H=pf.h},
-            {L=0.87, C=pf.C * 0.60, H=(pf.h + 8) % 360},
+            {L=math.max(0.44, math.min(0.58, L0)), C=C.lerp(C0, pf.C * 0.86, 0.65), H=hStart},
+            {L=pf.L, C=pf.C * 0.90, H=pf.h},
+            {L=0.86, C=pf.C * 0.56, H=(pf.h + 8) % 360},
           }
         elseif isVioletClean then
           -- Violeta armonizado (si Rosa ya esta aparte, conserva acento lila-orquidea; si no, florece hacia rosado)
