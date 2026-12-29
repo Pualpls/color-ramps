@@ -999,24 +999,37 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     fam[id] = {id=id, h=(d.h + hShift + jh) % 360, L=clamp(d.L + jl, 0.35, 0.9), C=d.C * prof.satMul * cMul}
   end
 
-  -- Con Conexion alta (>= 80%), los acentos (Oliva/Piel/Rosa) se tejen directo en el anillo para maxima cohesion sin ramas redundantes
+  -- Con Conexion alta (>= 80%), los acentos se tejen directo en el anillo para maxima cohesion sin ramas redundantes.
+  -- Familias hermanas se unifican en 1 sola rampa continua: Tierra+Piel (cafe->piel), Viol.+Rosa (violeta->rosa), Verde+Oliva.
   local mergeAccents = (conn >= 0.80)
   local cool, warm = {}, {}
   for _, id in ipairs(COOL_ORDER) do if famsMap[id] then cool[#cool + 1] = fam[id] end end
-  local oliveSeparate  = hasOlive and (#cool > 0) and not mergeAccents
-  if hasOlive and (#cool == 0 or mergeAccents) then cool[#cool + 1] = fam.olive end
+  local hasGreenCool = (famsMap.green == true)
+  local hasBlueOrCyanCool = (famsMap.blue == true or famsMap.cyan == true)
+  local oliveIntoForest = hasOlive and hasGreenCool and hasBlueOrCyanCool
+  local oliveSeparate = hasOlive and (#cool > 0) and not mergeAccents and not oliveIntoForest
+  if hasOlive and (#cool == 0 or (mergeAccents and not oliveIntoForest)) then cool[#cool + 1] = fam.olive end
+
+  local hasCoreWarm = (famsMap.gold == true or famsMap.orange == true or famsMap.red == true)
+  local earthWithSkin = hasEarth and hasSkin
+  local violetWithPink = hasViolet and hasPink
 
   if famsMap.gold then warm[#warm + 1] = fam.gold end
-  local skinSeparate   = hasSkin and ((famsMap.gold or famsMap.orange or famsMap.red) == true) and not mergeAccents
-  if hasSkin and not skinSeparate then warm[#warm + 1] = fam.skin end
+  -- Si Piel convive con Tierra (sin calidos base), van juntas en el arco: Claro -> Piel -> Tierra -> Oscuro.
+  -- Si conviven con calidos base, se unifican en 1 sola rama Tierra->Piel (no 2 ramas separadas).
+  local skinSeparate = hasSkin and hasCoreWarm and not hasEarth and not mergeAccents
+  if hasSkin and (not hasCoreWarm or (mergeAccents and not hasEarth)) then warm[#warm + 1] = fam.skin end
   if famsMap.orange then warm[#warm + 1] = fam.orange end
   if famsMap.red then warm[#warm + 1] = fam.red end
-  local pinkSeparate   = hasPink and ((famsMap.gold or famsMap.orange or famsMap.red) == true) and not mergeAccents
-  if hasPink and not pinkSeparate then warm[#warm + 1] = fam.pink end
-  local earthSeparate  = hasEarth and (#warm > 0)
-  if hasEarth and #warm == 0 then warm[#warm + 1] = fam.earth end
-  local violetSeparate = hasViolet and (#warm > 0)
-  if hasViolet and #warm == 0 then warm[#warm + 1] = fam.violet end
+  -- Si Rosa convive con Viol. (sin calidos base), van juntas en el arco: Claro -> Rosa -> Viol. -> Oscuro.
+  -- Si conviven con calidos base, se unifican en 1 sola rama Viol.->Rosa (no 2 ramas separadas).
+  local pinkSeparate = hasPink and hasCoreWarm and not hasViolet and not mergeAccents
+  if hasPink and (not hasCoreWarm or (mergeAccents and not hasViolet)) then warm[#warm + 1] = fam.pink end
+
+  local earthSeparate = hasEarth and hasCoreWarm
+  if hasEarth and not hasCoreWarm then warm[#warm + 1] = fam.earth end
+  local violetSeparate = hasViolet and hasCoreWarm
+  if hasViolet and not hasCoreWarm then warm[#warm + 1] = fam.violet end
   local nChrom = #cool + #warm
   local dark  = {L=prof.darkL,  C=prof.darkC,  H=prof.darkH}
   local light = {L=prof.lightL, C=prof.lightC, H=prof.lightH}
@@ -1064,7 +1077,11 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     if hasGray then list[#list + 1] = {id="gray"} end
     for _, f in ipairs(cool) do list[#list + 1] = f end
     if oliveSeparate then list[#list + 1] = fam.olive end
-    for _, f in ipairs(warm) do list[#list + 1] = f end
+    for _, f in ipairs(warm) do
+      if not ((earthWithSkin and f.id == "skin") or (violetWithPink and f.id == "pink")) then
+        list[#list + 1] = f
+      end
+    end
     if earthSeparate then list[#list + 1] = fam.earth end
     if skinSeparate then list[#list + 1] = fam.skin end
     if pinkSeparate then list[#list + 1] = fam.pink end
@@ -1086,6 +1103,28 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
           local H = C.lerp(dark.H, lEnd, t)
           cols[k] = lchColor(L, Cc, H)
         end
+        uniqList(cols)
+        data.ramps[#data.ramps + 1] = cols
+      elseif f.id == "earth" and earthWithSkin then
+        local sf = fam.skin
+        keys = {
+          {L=dark.L + 0.05, C=f.C * 0.52, H=f.h - 14},
+          {L=f.L, C=f.C, H=f.h},
+          {L=sf.L, C=sf.C * 0.96, H=sf.h},
+          {L=0.88, C=sf.C * 0.72, H=sf.h + 10},
+        }
+        local cols = sampleInclusive(keys, n)
+        uniqList(cols)
+        data.ramps[#data.ramps + 1] = cols
+      elseif f.id == "violet" and violetWithPink then
+        local pf = fam.pink
+        keys = {
+          {L=dark.L + 0.06, C=f.C * 0.68, H=(f.h - 12) % 360},
+          {L=f.L, C=f.C, H=(f.h + 10) % 360},
+          {L=pf.L, C=pf.C * 0.96, H=pf.h},
+          {L=0.88, C=pf.C * 0.58, H=(pf.h + 6) % 360},
+        }
+        local cols = sampleInclusive(keys, n)
         uniqList(cols)
         data.ramps[#data.ramps + 1] = cols
       else
@@ -1419,21 +1458,33 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         local cm = isDarkForest and 0.72 or (isEarthBrown and 0.50 or chromaByPass[sl.pass])
         local keys
         if isDarkForest then
-          local midH = shiftTowardHue(H0, 168, 24)
+          local midH = oliveIntoForest and fam.olive.h or shiftTowardHue(H0, 168, 24)
+          local midC = oliveIntoForest and (fam.olive.C * 1.05) or (C0 * 0.70)
           local darkBlueH = (dark.H >= 195 and dark.H <= 275) and dark.H or 236
-          local endH = shiftTowardHue(midH, darkBlueH, 74)
+          local endH = shiftTowardHue(midH, darkBlueH, oliveIntoForest and 62 or 74)
           keys = {
             {L=L0, C=C0, H=H0},
-            {L=C.lerp(L0, endL, 0.48), C=C0 * 0.70, H=midH},
+            {L=C.lerp(L0, endL, 0.45), C=midC, H=midH},
             {L=pole.L + 0.03, C=math.max(pole.C, C0 * 0.44), H=endH},
           }
         elseif isEarthBrown then
           local ef = fam.earth
-          keys = {
-            {L=math.min(0.84, math.max(0.72, L0 - 0.03)), C=math.min(0.086, ef.C * 1.02), H=ef.h + 16},
-            {L=ef.L + 0.02, C=ef.C, H=ef.h},
-            {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
-          }
+          if earthWithSkin then
+            -- Rampa unificada Piel -> Tierra (durazno claro -> piel calida -> cafe medio -> cafe profundo)
+            local sf = fam.skin
+            keys = {
+              {L=0.87, C=sf.C * 0.76, H=sf.h + 10},
+              {L=sf.L, C=sf.C * 0.96, H=sf.h},
+              {L=ef.L + 0.02, C=ef.C, H=ef.h},
+              {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
+            }
+          else
+            keys = {
+              {L=math.min(0.84, math.max(0.72, L0 - 0.03)), C=math.min(0.086, ef.C * 1.02), H=ef.h + 16},
+              {L=ef.L + 0.02, C=ef.C, H=ef.h},
+              {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
+            }
+          end
         elseif isSkinTone then
           -- Piel: identidad clara durazno-piel (calida, luminosa y distinta de Oro/Tierra)
           local sf = fam.skin
@@ -1459,17 +1510,27 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
             {L=0.87, C=pf.C * 0.62, H=(pf.h + 6) % 360},
           }
         elseif isVioletClean then
-          -- Violeta armonizado (si Rosa ya esta aparte, conserva acento lila-orquidea; si no, florece hacia rosado)
           local vf = fam.violet
-          local hasWarmChrom = (famsMap.red == true or famsMap.gold == true or famsMap.orange == true)
           local deepH = shiftTowardHue((vf.h - 12) % 360, dark.H, 18)
-          local midH  = (vf.h + 12) % 360
-          local pinkH = hasPink and 326 or (hasWarmChrom and 354 or 346)
-          keys = {
-            {L=0.28, C=vf.C * 0.72, H=deepH},
-            {L=0.52, C=vf.C * 0.96, H=midH},
-            {L=0.83, C=vf.C * 0.72, H=pinkH},
-          }
+          if violetWithPink then
+            -- Rampa unificada Viol. -> Rosa (violeta profundo -> orquidea -> rosa vivo -> sakura claro)
+            local pf = fam.pink
+            keys = {
+              {L=0.28, C=vf.C * 0.74, H=deepH},
+              {L=0.50, C=vf.C * 0.98, H=(vf.h + 14) % 360},
+              {L=pf.L, C=pf.C * 0.98, H=pf.h},
+              {L=0.87, C=pf.C * 0.60, H=(pf.h + 6) % 360},
+            }
+          else
+            local hasWarmChrom = (famsMap.red == true or famsMap.gold == true or famsMap.orange == true)
+            local midH  = (vf.h + 12) % 360
+            local pinkH = hasWarmChrom and 354 or 346
+            keys = {
+              {L=0.28, C=vf.C * 0.72, H=deepH},
+              {L=0.52, C=vf.C * 0.96, H=midH},
+              {L=0.83, C=vf.C * 0.72, H=pinkH},
+            }
+          end
         else
           local maxStepH
           if math.abs(dh) <= 75 then
@@ -1491,7 +1552,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         local stepB = isSpecial and (total / n) or math.min(total / n, ringStep)
         local cols = {}
         local startY
-        if isEarthBrown then startY = math.min(214, math.max(185, C.luma(nodeCol) - 10))
+        if isEarthBrown then startY = earthWithSkin and math.min(224, lightY - 10) or math.min(214, math.max(185, C.luma(nodeCol) - 10))
         elseif isSkinTone then startY = math.min(224, lightY - 10)
         elseif isOliveMoss then startY = math.min(198, lightY - 22)
         elseif isPinkRose then startY = math.max(darkY + 42, 74)
@@ -1506,7 +1567,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         elseif isPinkRose then
           targetEndY = math.min(lightY - 8, math.max(startY + n * yStep, 206))
         elseif isVioletClean then
-          targetEndY = math.min(lightY - 10, math.max(startY + n * yStep, 186))
+          targetEndY = math.min(lightY - 8, math.max(startY + n * yStep, violetWithPink and 212 or 186))
         elseif towardDark then
           targetEndY = math.max(darkY + 12, startY - n * yStep)
         else
