@@ -1577,8 +1577,8 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
       return kList
     end
 
-    local chromaByPass = {0.54, 0.55, 0.78, 0.34}
-    local driftByPass = {0, 0, 14, -14}
+    local chromaByPass = {0.84, 0.78, 0.58, 0.42}
+    local driftByPass = {0, 0, 10, -10}
     for b = 1, nb do
       local sl = slots[b]
       local n = counts[b]
@@ -1682,11 +1682,11 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         idx = clamp(idx, 1, #list)
         local nodeCol = list[idx]
         local L0, C0, H0 = colorLch(nodeCol)
-        local towardDark = isDarkForest and true or (L0 >= 0.60)
+        local towardDark = isDarkForest and true or (L0 >= 0.56)
         if not isSpecial and (sl.pass == 2 or sl.pass == 4) then towardDark = not towardDark end
         local pole = towardDark and dark or light
         local dh = ((pole.H - H0 + 540) % 360) - 180
-        local endL = towardDark and (pole.L + 0.04) or (pole.L - 0.04)
+        local endL = towardDark and (pole.L + 0.05) or (pole.L - 0.05)
         local cm = isDarkForest and 0.72 or chromaByPass[sl.pass]
         local keys
         if isDarkForest then
@@ -1702,19 +1702,41 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         elseif specialRaw then
           keys = orientAndBridge(specialRaw, nodeCol, n)
         else
+          -- Variante intermedia propia de cada familia seleccionada compartiendo los mismos polos Oscuro y Claro
+          -- (ej. Azul, Agua y Verde viven en ramas distintas con sus propios tonos intermedios, sin inventar familias apagadas)
           local maxStepH
-          if math.abs(dh) <= 75 then
-            maxStepH = dh * 0.35
-          elseif towardDark and H0 >= 45 and H0 <= 115 then
-            maxStepH = -22
+          if towardDark then
+            if H0 >= 120 and H0 <= 215 then
+              -- Verde/Menta/Agua oscureciendo: curva natural hacia bosque/petroleo/azul oscuro
+              maxStepH = clamp(dh * 0.36, 10, 34)
+            elseif H0 >= 45 and H0 <= 115 then
+              -- Oro/Ocre/Naranja oscureciendo: curva calida hacia ambar/siena (nunca hacia verde)
+              maxStepH = -20
+            elseif H0 < 45 or H0 >= 330 then
+              -- Coral/Rojo/Vino oscureciendo: curva hacia carmesi/vino profundo
+              maxStepH = -16
+            else
+              maxStepH = clamp(dh * 0.28, -18, 18)
+            end
           else
-            maxStepH = clamp(dh, -20, 20)
+            if H0 >= 190 and H0 <= 310 then
+              -- Azul/Indigo/Viol. aclarando: hacia cielo/hielo/lavanda sin cruzar por verde ni durazno
+              maxStepH = (H0 >= 285) and 14 or -12
+            elseif H0 >= 120 and H0 < 190 then
+              -- Verde/Menta/Agua aclarando: hacia lima/aguamarina fresca
+              maxStepH = clamp(dh * 0.30, -22, 16)
+            else
+              -- Calidos aclarando: hacia durazno/crema-dorado
+              maxStepH = clamp(dh * 0.32, -16, 22)
+            end
           end
           local dr = driftByPass[sl.pass] * 0.5
+          local midC = math.max(C0 * cm, sl.f.C * (sl.pass == 1 and 0.88 or 0.72))
+          local tipC = math.max(pole.C * 1.15, midC * (towardDark and 0.58 or 0.52))
           keys = {
             {L=L0, C=C0, H=H0},
-            {L=(L0 + endL) * 0.5, C=C0 * cm, H=H0 + maxStepH * 0.5 + dr},
-            {L=endL, C=math.max(pole.C, C0 * cm * 0.45), H=H0 + maxStepH + dr},
+            {L=C.lerp(L0, endL, 0.50), C=midC, H=(H0 + maxStepH * 0.5 + dr) % 360},
+            {L=endL, C=tipC, H=(H0 + maxStepH + dr) % 360},
           }
         end
         local pts, cum = buildFinePath(keys)
@@ -1735,9 +1757,9 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
             targetEndY = math.min(lightY - 10, math.max(startY + n * 24, tipEstY))
           end
         elseif towardDark then
-          targetEndY = math.max(darkY + 12, startY - n * 22)
+          targetEndY = math.max(darkY + 14, startY - n * 34)
         else
-          targetEndY = math.min(lightY - 18, startY + n * 22)
+          targetEndY = math.min(lightY - 12, startY + n * 34)
         end
         for k = 1, n do
           local rawC = pickAt(pts, cum, stepB * k)
