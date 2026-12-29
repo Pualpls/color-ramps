@@ -1493,6 +1493,60 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         end
       end
     end
+    -- Helper: busca el mejor nodo real en el anillo (primero vecinos naturales; si faltan, el mas cercano perceptual)
+    local function labDistSq3(L1, a1, b1, L2, a2, b2)
+      local dL, da, db = L1 - L2, a1 - a2, b1 - b2
+      return dL * dL + da * da + db * db
+    end
+    local function findClosestRingNode(prefIds, endA, endB)
+      if prefIds then
+        for _, pid in ipairs(prefIds) do
+          if data.famNode[pid] then return data.famNode[pid] end
+        end
+      end
+      local bestNode, bestD = nil, math.huge
+      local function checkList(routeName, list)
+        for i = 1, #list do
+          local Lc, ac, bc = C.rgbToLab(list[i])
+          for _, ep in ipairs({endA, endB}) do
+            if ep then
+              local er = math.rad(ep.H)
+              local d = labDistSq3(Lc, ac, bc, ep.L, ep.C * math.cos(er), ep.C * math.sin(er))
+              if d < bestD then
+                bestD = d
+                bestNode = {route=routeName, idx=i}
+              end
+            end
+          end
+        end
+      end
+      if #data.cool > 0 then checkList("cool", data.cool) end
+      if #data.warm > 0 then checkList("warm", data.warm) end
+      return bestNode
+    end
+    -- Orienta una rama especial para que el extremo pegado al nodo del anillo coincida en luz y conecte suave
+    local function orientAndBridge(rawKeys, nodeCol, nSteps)
+      local L0, C0, H0 = colorLch(nodeCol)
+      local firstK, lastK = rawKeys[1], rawKeys[#rawKeys]
+      local kList = {}
+      if math.abs(L0 - lastK.L) < math.abs(L0 - firstK.L) then
+        for i = #rawKeys, 1, -1 do kList[#kList + 1] = rawKeys[i] end
+      else
+        for i = 1, #rawKeys do kList[#kList + 1] = rawKeys[i] end
+      end
+      if nSteps >= 2 then
+        table.insert(kList, 1, {L=L0, C=C0, H=H0})
+      else
+        -- 1 solo color: acerca suavemente al nodo sin perder el matiz propio
+        local mid = kList[math.ceil(#kList / 2)]
+        kList = {
+          {L=L0, C=C0, H=H0},
+          {L=C.lerp(L0, mid.L, 0.72), C=C.lerp(C0, mid.C, 0.78), H=shiftTowardHue(H0, mid.H, 48)},
+        }
+      end
+      return kList
+    end
+
     local chromaByPass = {0.54, 0.55, 0.78, 0.34}
     local driftByPass = {0, 0, 14, -14}
     for b = 1, nb do
@@ -1507,17 +1561,87 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         local isVioletClean = (sl.f.id == "violet" and sl.pass == 1 and violetSeparate)
         local isDarkForest  = (sl.f.id == "green" and sl.pass == 1 and needDarkForest)
         local isSpecial = isEarthBrown or isSkinTone or isSteelSlate or isOliveMoss or isPinkRose or isVioletClean or isDarkForest
-        local node = data.famNode[sl.f.id]
-        if isEarthBrown or isSkinTone then
-          node = data.famNode.gold or ((B > 0) and {route="warm", idx=1} or {route="cool", idx=math.max(1, #data.cool)})
+
+        -- Primero construir las claves base de la familia especial para elegir el mejor nodo de anclaje real
+        local specialRaw = nil
+        local prefIds = nil
+        if isEarthBrown then
+          local ef = fam.earth
+          prefIds = {"ochre", "gold", "orange", "coral", "red"}
+          if earthWithSkin then
+            local sf = hasSkin and fam.skin or fam.sand
+            specialRaw = {
+              {L=0.87, C=sf.C * 0.76, H=sf.h + 10},
+              {L=sf.L, C=sf.C * 0.96, H=sf.h},
+              {L=ef.L + 0.02, C=ef.C, H=ef.h},
+              {L=dark.L + 0.05, C=math.max(dark.C, ef.C * 0.52), H=ef.h - 14},
+            }
+          else
+            specialRaw = {
+              {L=0.78, C=math.min(0.086, ef.C * 1.02), H=ef.h + 16},
+              {L=ef.L + 0.02, C=ef.C, H=ef.h},
+              {L=dark.L + 0.05, C=math.max(dark.C, ef.C * 0.52), H=ef.h - 14},
+            }
+          end
+        elseif isSkinTone then
+          local sf = hasSkin and fam.skin or fam.sand
+          prefIds = {"ochre", "gold", "orange", "coral", "red"}
+          specialRaw = {
+            {L=0.87, C=sf.C * 0.76, H=sf.h + 10},
+            {L=sf.L, C=sf.C * 0.96, H=sf.h},
+            {L=0.50, C=sf.C * 0.84, H=sf.h - 14},
+          }
         elseif isSteelSlate then
-          node = data.famNode.blue or ((A > 0) and {route="cool", idx=1} or {route="warm", idx=#data.warm})
+          local stf = fam.steel
+          prefIds = {"blue", "indigo", "cyan"}
+          specialRaw = {
+            {L=0.34, C=stf.C * 0.95, H=stf.h + 8},
+            {L=stf.L, C=stf.C, H=stf.h},
+            {L=0.80, C=stf.C * 0.72, H=stf.h - 12},
+          }
         elseif isOliveMoss then
-          node = data.famNode.green or ((A > 0) and {route="cool", idx=math.max(1, #data.cool)} or {route="warm", idx=1})
+          local of = fam.olive
+          prefIds = {"green", "mint", "gold", "ochre", "cyan"}
+          specialRaw = {
+            {L=0.75, C=of.C * 0.90, H=of.h - 6},
+            {L=of.L, C=of.C * 0.98, H=of.h},
+            {L=0.31, C=of.C * 0.68, H=of.h + 10},
+          }
         elseif isPinkRose then
-          node = data.famNode.red or ((B > 0) and {route="warm", idx=math.max(1, #data.warm // 2)} or {route="cool", idx=1})
+          local pf = hasPink and fam.pink or fam.lilac
+          prefIds = {"red", "coral", "wine", "orange"}
+          specialRaw = {
+            {L=0.46, C=pf.C * 0.92, H=(pf.h - 10) % 360},
+            {L=pf.L, C=pf.C * 0.98, H=pf.h},
+            {L=0.87, C=pf.C * 0.62, H=(pf.h + 6) % 360},
+          }
         elseif isVioletClean then
-          node = (A > 0) and {route="cool", idx=1} or ((B > 0) and {route="warm", idx=#data.warm} or nil)
+          local vf = fam.violet
+          local deepH = shiftTowardHue((vf.h - 12) % 360, dark.H, 18)
+          prefIds = {"indigo", "blue", "wine", "red"}
+          if violetWithPink then
+            local pf = hasPink and fam.pink or fam.lilac
+            specialRaw = {
+              {L=0.28, C=vf.C * 0.74, H=deepH},
+              {L=0.50, C=vf.C * 0.98, H=(vf.h + 14) % 360},
+              {L=pf.L, C=pf.C * 0.98, H=pf.h},
+              {L=0.87, C=pf.C * 0.60, H=(pf.h + 6) % 360},
+            }
+          else
+            local hasWarmChrom = (famsMap.red == true or famsMap.gold == true or famsMap.orange == true)
+            local midH  = (vf.h + 12) % 360
+            local pinkH = hasWarmChrom and 354 or 346
+            specialRaw = {
+              {L=0.28, C=vf.C * 0.72, H=deepH},
+              {L=0.52, C=vf.C * 0.96, H=midH},
+              {L=0.83, C=vf.C * 0.72, H=pinkH},
+            }
+          end
+        end
+
+        local node = data.famNode[sl.f.id]
+        if specialRaw then
+          node = findClosestRingNode(prefIds, specialRaw[1], specialRaw[#specialRaw])
         end
         local route = node and node.route or ((A > 0) and "cool" or "warm")
         local list = data[route]
@@ -1528,13 +1652,12 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         idx = clamp(idx, 1, #list)
         local nodeCol = list[idx]
         local L0, C0, H0 = colorLch(nodeCol)
-        local towardDark = (isDarkForest or isEarthBrown or isSkinTone or isOliveMoss) and true
-          or ((isVioletClean or isPinkRose) and false or (L0 >= 0.60))
+        local towardDark = isDarkForest and true or (L0 >= 0.60)
         if not isSpecial and (sl.pass == 2 or sl.pass == 4) then towardDark = not towardDark end
         local pole = towardDark and dark or light
         local dh = ((pole.H - H0 + 540) % 360) - 180
         local endL = towardDark and (pole.L + 0.04) or (pole.L - 0.04)
-        local cm = isDarkForest and 0.72 or (isEarthBrown and 0.50 or chromaByPass[sl.pass])
+        local cm = isDarkForest and 0.72 or chromaByPass[sl.pass]
         local keys
         if isDarkForest then
           local midH = oliveIntoForest and fam.olive.h or shiftTowardHue(H0, 168, 24)
@@ -1546,78 +1669,8 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
             {L=C.lerp(L0, endL, 0.45), C=midC, H=midH},
             {L=pole.L + 0.03, C=math.max(pole.C, C0 * 0.44), H=endH},
           }
-        elseif isEarthBrown then
-          local ef = fam.earth
-          if earthWithSkin then
-            -- Rampa unificada Piel/Arena -> Tierra (claro -> piel/arena -> cafe medio -> cafe profundo)
-            local sf = hasSkin and fam.skin or fam.sand
-            keys = {
-              {L=0.87, C=sf.C * 0.76, H=sf.h + 10},
-              {L=sf.L, C=sf.C * 0.96, H=sf.h},
-              {L=ef.L + 0.02, C=ef.C, H=ef.h},
-              {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
-            }
-          else
-            keys = {
-              {L=math.min(0.84, math.max(0.72, L0 - 0.03)), C=math.min(0.086, ef.C * 1.02), H=ef.h + 16},
-              {L=ef.L + 0.02, C=ef.C, H=ef.h},
-              {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
-            }
-          end
-        elseif isSkinTone then
-          -- Piel / Arena: identidad clara durazno-piel o arena-pergamino
-          local sf = hasSkin and fam.skin or fam.sand
-          keys = {
-            {L=0.87, C=sf.C * 0.76, H=sf.h + 10},
-            {L=sf.L, C=sf.C * 0.96, H=sf.h},
-            {L=0.50, C=sf.C * 0.84, H=sf.h - 14},
-          }
-        elseif isSteelSlate then
-          -- Acero / Pizarra metalica: azul-gris frio limpio para armaduras y piedra
-          local stf = fam.steel
-          keys = {
-            {L=0.34, C=stf.C * 0.95, H=stf.h + 8},
-            {L=stf.L, C=stf.C, H=stf.h},
-            {L=0.80, C=stf.C * 0.72, H=stf.h - 12},
-          }
-        elseif isOliveMoss then
-          -- Oliva/Musgo: identidad clara musgo-oliva organico (distinto de Verde esmeralda)
-          local of = fam.olive
-          keys = {
-            {L=0.75, C=of.C * 0.90, H=of.h - 6},
-            {L=of.L, C=of.C * 0.98, H=of.h},
-            {L=0.31, C=of.C * 0.68, H=of.h + 10},
-          }
-        elseif isPinkRose then
-          -- Rosa / Lila: identidad clara rosa-frambuesa o lavanda-lila limpia
-          local pf = hasPink and fam.pink or fam.lilac
-          keys = {
-            {L=0.46, C=pf.C * 0.92, H=(pf.h - 10) % 360},
-            {L=pf.L, C=pf.C * 0.98, H=pf.h},
-            {L=0.87, C=pf.C * 0.62, H=(pf.h + 6) % 360},
-          }
-        elseif isVioletClean then
-          local vf = fam.violet
-          local deepH = shiftTowardHue((vf.h - 12) % 360, dark.H, 18)
-          if violetWithPink then
-            -- Rampa unificada Viol. -> Rosa/Lila (violeta profundo -> orquidea -> rosa/lila -> luz suave)
-            local pf = hasPink and fam.pink or fam.lilac
-            keys = {
-              {L=0.28, C=vf.C * 0.74, H=deepH},
-              {L=0.50, C=vf.C * 0.98, H=(vf.h + 14) % 360},
-              {L=pf.L, C=pf.C * 0.98, H=pf.h},
-              {L=0.87, C=pf.C * 0.60, H=(pf.h + 6) % 360},
-            }
-          else
-            local hasWarmChrom = (famsMap.red == true or famsMap.gold == true or famsMap.orange == true)
-            local midH  = (vf.h + 12) % 360
-            local pinkH = hasWarmChrom and 354 or 346
-            keys = {
-              {L=0.28, C=vf.C * 0.72, H=deepH},
-              {L=0.52, C=vf.C * 0.96, H=midH},
-              {L=0.83, C=vf.C * 0.72, H=pinkH},
-            }
-          end
+        elseif specialRaw then
+          keys = orientAndBridge(specialRaw, nodeCol, n)
         else
           local maxStepH
           if math.abs(dh) <= 75 then
@@ -1638,27 +1691,23 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
         local total = cum[#cum]
         local stepB = isSpecial and (total / n) or math.min(total / n, ringStep)
         local cols = {}
-        local startY
-        if isEarthBrown then startY = earthWithSkin and math.min(224, lightY - 10) or math.min(214, math.max(185, C.luma(nodeCol) - 10))
-        elseif isSkinTone then startY = math.min(224, lightY - 10)
-        elseif isOliveMoss then startY = math.min(198, lightY - 22)
-        elseif isPinkRose then startY = math.max(darkY + 42, 74)
-        elseif isVioletClean then startY = math.max(darkY + 24, C.luma(nodeCol) + 10)
-        else startY = C.luma(nodeCol) end
-        local yStep = isDarkForest and 44 or ((isEarthBrown or isOliveMoss) and 44 or (isSkinTone and 38 or ((isVioletClean or isPinkRose) and 46 or 22)))
+        local startY = C.luma(nodeCol)
         local targetEndY
         if isDarkForest then
-          targetEndY = math.max(darkY + 14, math.min(startY - n * yStep, 58))
-        elseif isSkinTone then
-          targetEndY = math.max(darkY + 52, math.min(startY - n * yStep, 118))
-        elseif isPinkRose then
-          targetEndY = math.min(lightY - 8, math.max(startY + n * yStep, 206))
-        elseif isVioletClean then
-          targetEndY = math.min(lightY - 8, math.max(startY + n * yStep, violetWithPink and 212 or 186))
+          targetEndY = math.max(darkY + 14, math.min(startY - n * 44, 58))
+        elseif specialRaw then
+          -- Valor final continuo y monotonico desde el nodo del anillo hacia la punta de la rama
+          local tipL = keys[#keys].L
+          local tipEstY = C.luma(lchColor(tipL, keys[#keys].C, keys[#keys].H))
+          if tipL < L0 then
+            targetEndY = math.max(darkY + 14, math.min(startY - n * 24, tipEstY))
+          else
+            targetEndY = math.min(lightY - 10, math.max(startY + n * 24, tipEstY))
+          end
         elseif towardDark then
-          targetEndY = math.max(darkY + 12, startY - n * yStep)
+          targetEndY = math.max(darkY + 12, startY - n * 22)
         else
-          targetEndY = math.min(lightY - 18, startY + n * yStep)
+          targetEndY = math.min(lightY - 18, startY + n * 22)
         end
         for k = 1, n do
           local rawC = pickAt(pts, cum, stepB * k)
