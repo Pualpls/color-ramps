@@ -1749,6 +1749,103 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     end
   end
 
+  -- Fase 1.5: Consolidacion armonica de tonos demasiado similares (punto medio + propagacion suave al resto)
+  -- Si una celda de rama queda demasiado cerca de una celda del anillo:
+  --  1) La celda del anillo se ajusta al punto medio perceptual (conservando su valor en grises)
+  --     y sus vecinos inmediatos se armonizan suavemente (22%) manteniendo su escala de grises.
+  --  2) La celda redundante de la rama se desplaza hacia un tono libre realmente distinto (>= mergeThresh).
+  if #data.branches > 0 then
+    local mergeThresh = (N <= 28) and 0.052 or ((N <= 44) and 0.042 or 0.032)
+    local mergeThreshSq = mergeThresh * mergeThresh
+    local function labD2(c1, c2)
+      local L1, a1, b1 = C.rgbToLab(c1)
+      local L2, a2, b2 = C.rgbToLab(c2)
+      local dL, da, db = L1 - L2, a1 - a2, b1 - b2
+      return dL * dL + da * da + db * db
+    end
+    local function minDistToOthers(cand, skipBr, skipCi)
+      local best = math.huge
+      local ck = C.rgbKey(cand)
+      local function chk(c)
+        if C.rgbKey(c) == ck then return 0 end
+        local d2 = labD2(cand, c)
+        if d2 < best then best = d2 end
+        return best
+      end
+      if chk(data.dark) == 0 then return 0 end
+      if chk(data.light) == 0 then return 0 end
+      for i = 1, #data.cool do if chk(data.cool[i]) == 0 then return 0 end end
+      for i = 1, #data.warm do if chk(data.warm[i]) == 0 then return 0 end end
+      for i = 1, #data.gray do if chk(data.gray[i]) == 0 then return 0 end end
+      for bi = 1, #data.branches do
+        local cols = data.branches[bi].colors
+        for ci = 1, #cols do
+          if not (bi == skipBr and ci == skipCi) then
+            if chk(cols[ci]) == 0 then return 0 end
+          end
+        end
+      end
+      return best
+    end
+
+    for _ = 1, 2 do
+      local changed = false
+      for bi = 1, #data.branches do
+        local cols = data.branches[bi].colors
+        for ci = 1, #cols do
+          local B = cols[ci]
+          -- Buscar la celda mas cercana del anillo (cool, warm o gray)
+          local bestList, bestIdx, bestD2 = nil, nil, math.huge
+          for _, list in ipairs({data.cool, data.warm, data.gray}) do
+            for ri = 1, #list do
+              local d2 = labD2(B, list[ri])
+              if d2 < bestD2 then bestD2, bestList, bestIdx = d2, list, ri end
+            end
+          end
+          if bestList and bestD2 < mergeThreshSq then
+            -- 1) Punto medio perceptual en la celda del anillo (preservando su valor en grises)
+            local R = bestList[bestIdx]
+            local mid = withTargetLuma(C.lerpLab(R, B, 0.45), C.luma(R))
+            bestList[bestIdx] = mid
+            -- Propagacion armonica suave (22%) a los vecinos inmediatos del anillo sin alterar sus valores
+            if bestIdx > 1 then
+              local nb = bestList[bestIdx - 1]
+              bestList[bestIdx - 1] = withTargetLuma(C.lerpLab(nb, mid, 0.22), C.luma(nb))
+            end
+            if bestIdx < #bestList then
+              local nb = bestList[bestIdx + 1]
+              bestList[bestIdx + 1] = withTargetLuma(C.lerpLab(nb, mid, 0.22), C.luma(nb))
+            end
+            -- 2) Reubicar la celda redundante de la rama a un tono libre, util y bien separado
+            local L0, a0, b0 = C.rgbToLab(B)
+            local bestCand, bestCandD2 = B, minDistToOthers(B, bi, ci)
+            local dLs = {-0.08, 0.08, -0.14, 0.14, -0.20, 0.20, 0}
+            local cMuls = {0.62, 1.35, 0.42, 1.0, 1.60}
+            local hDegs = {0, -8, 8}
+            for _, dL in ipairs(dLs) do
+              for _, cm in ipairs(cMuls) do
+                for _, hDeg in ipairs(hDegs) do
+                  local rad = math.rad(hDeg)
+                  local cs, sn = math.cos(rad), math.sin(rad)
+                  local ca, cb = (a0 * cs - b0 * sn) * cm, (a0 * sn + b0 * cs) * cm
+                  local cand = gamutLabColor(clamp(L0 + dL, 0.14, 0.94), ca, cb, 1.0)
+                  local d2 = minDistToOthers(cand, bi, ci)
+                  if d2 > bestCandD2 then
+                    bestCand, bestCandD2 = cand, d2
+                  end
+                end
+              end
+              if bestCandD2 >= mergeThreshSq * 1.15 then break end
+            end
+            cols[ci] = bestCand
+            changed = true
+          end
+        end
+      end
+      if not changed then break end
+    end
+  end
+
   return data
 end
 
@@ -3663,7 +3760,7 @@ function P.onPaint(ev)
         elseif hovLab and rk ~= hovKey then
           local cL, ca, cb = C.rgbToLab(col)
           local dL, da, db = cL - hovLab[1], ca - hovLab[2], cb - hovLab[3]
-          if (dL * dL + da * da + db * db) < (0.048 * 0.048) then
+          if (dL * dL + da * da + db * db) < (0.042 * 0.042) then
             nearDupRects[#nearDupRects + 1] = cRect
           end
         end
