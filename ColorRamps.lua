@@ -3228,6 +3228,7 @@ local palEditState = nil
 local palHoverZone = nil
 local palHoverCell = nil
 local palDragCell = nil
+local palBridgeDrag = nil
 local palErasingDrag = false
 local palErasePushedUndo = false
 local palTooltipWait = 0
@@ -3422,7 +3423,7 @@ local TOOLTIP_INFO = {
   end,
   ["tool:bridge"] = function()
     return tr("Puente (conectar 2 colores)", "Bridge (connect 2 colors)"), {
-      tr("Clic en color A y luego en color B para unirlos.", "Click color A then color B to connect them."),
+      tr("Clic izq: Principal | Clic der: Secundario | Arrastra de A a B para unirlos.", "Left-click: Primary | Right-click: Secondary | Drag A to B to connect."),
       tr("Si estan lejos, crea 'Largo puente' tonos + 1 falso duplicado de B sin inflar el total.", "For distant cells, creates 'Bridge len' tones + 1 portal copy of B without inflating unique count."),
     }
   end,
@@ -4003,7 +4004,32 @@ function P.onMouseDown(ev)
         P.rebuild(false)
       end
       return
-    elseif pst.tool == "bridge" or pst.tool == "branch" then
+    elseif pst.tool == "bridge" then
+      if ev.button == MouseButton.RIGHT then
+        pst.anchor = nil
+        palBridgeDrag = nil
+        if curCol then F.applyNewBase(curCol, 2) end
+        P.repaint()
+        return
+      elseif ev.button == MouseButton.LEFT then
+        pst.lastBridge = nil
+        local planted = false
+        local startCol = curCol
+        if not startCol then
+          P.pushUndo()
+          P.bakeGrading()
+          startCol = C.toRgb(state.baseFg)
+          pst.baseGrid[ck] = startCol
+          pst.customEdited = true
+          planted = true
+          P.buildPalette()
+        end
+        pst.anchor = {x=gx, y=gy}
+        palBridgeDrag = {sx=gx, sy=gy, tx=gx, ty=gy, col=startCol, moved=false, planted=planted}
+        P.repaint()
+      end
+      return
+    elseif pst.tool == "branch" then
       if not pst.anchor then
         if ev.button == MouseButton.RIGHT then return end
         pst.lastBridge = nil
@@ -4022,26 +4048,16 @@ function P.onMouseDown(ev)
           P.repaint()
           return
         end
-        if pst.tool == "bridge" and ev.button == MouseButton.RIGHT then
-          pst.anchor = nil
-          P.repaint()
-          return
-        end
-        local invertDir = (pst.tool == "branch" and ev.button == MouseButton.RIGHT)
-        local prev = computeActionPreview(pst.tool, pst.anchor, gx, gy, invertDir)
+        local invertDir = (ev.button == MouseButton.RIGHT)
+        local prev = computeActionPreview("branch", pst.anchor, gx, gy, invertDir)
         if prev then
           P.pushUndo()
           P.bakeGrading()
-          local preSnap = (pst.tool == "bridge") and cloneGrid(pst.baseGrid) or nil
           for _, p in ipairs(prev) do
             pst.baseGrid[cellKey(p.x, p.y)] = C.toRgb(p.color)
           end
           pst.customEdited = true
-          if pst.tool == "bridge" then
-            pst.lastBridge = {ax=pst.anchor.x, ay=pst.anchor.y, bx=gx, by=gy, preGrid=preSnap}
-          else
-            pst.lastBridge = nil
-          end
+          pst.lastBridge = nil
         end
         pst.anchor = nil
         P.rebuild(false)
@@ -4105,6 +4121,15 @@ function P.onMouseMove(ev)
     if gx ~= palDragCell.tx or gy ~= palDragCell.ty then
       palDragCell.tx, palDragCell.ty = gx, gy
       if gx ~= palDragCell.sx or gy ~= palDragCell.sy then palDragCell.moved = true end
+      P.repaint()
+    end
+    return
+  end
+  if palBridgeDrag and gx and gy then
+    palHoverCell = {x=gx, y=gy}
+    if gx ~= palBridgeDrag.tx or gy ~= palBridgeDrag.ty then
+      palBridgeDrag.tx, palBridgeDrag.ty = gx, gy
+      if gx ~= palBridgeDrag.sx or gy ~= palBridgeDrag.sy then palBridgeDrag.moved = true end
       P.repaint()
     end
     return
@@ -4190,6 +4215,35 @@ function P.onMouseMove(ev)
 end
 
 function P.onMouseUp()
+  if palBridgeDrag then
+    local bd = palBridgeDrag
+    palBridgeDrag = nil
+    local pst = state.pal
+    if not bd.moved or (bd.tx == bd.sx and bd.ty == bd.sy) then
+      pst.anchor = nil
+      if bd.col and not bd.planted then
+        F.applyNewBase(bd.col, 1)
+      end
+      P.repaint()
+    else
+      local prev = computeActionPreview("bridge", {x=bd.sx, y=bd.sy}, bd.tx, bd.ty, false)
+      if prev then
+        P.pushUndo()
+        P.bakeGrading()
+        local preSnap = cloneGrid(pst.baseGrid)
+        for _, p in ipairs(prev) do
+          pst.baseGrid[cellKey(p.x, p.y)] = C.toRgb(p.color)
+        end
+        pst.customEdited = true
+        pst.lastBridge = {ax=bd.sx, ay=bd.sy, bx=bd.tx, by=bd.ty, preGrid=preSnap}
+        pst.anchor = nil
+        P.rebuild(false)
+      else
+        pst.anchor = nil
+        P.repaint()
+      end
+    end
+  end
   if palDragCell then
     local dc = palDragCell
     palDragCell = nil
