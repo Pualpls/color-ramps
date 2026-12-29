@@ -486,6 +486,70 @@ for k, defVal in pairs(DEFAULT_FAMS) do
   end
 end
 
+local FAV_FILE = (app.fs and app.fs.userConfigPath and app.fs.joinPath)
+  and app.fs.joinPath(app.fs.userConfigPath, "goblind_palettes.json") or nil
+local FAV_BAK  = FAV_FILE and (FAV_FILE .. ".bak") or nil
+
+local function normalizeFavTable(raw)
+  local out = {}
+  if type(raw) ~= "table" then return out end
+  for i = 1, 12 do
+    local e = raw[i] or raw[tostring(i)]
+    if type(e) == "table" and type(e.cells) == "table" and #e.cells > 0 then
+      out[i] = e
+    end
+  end
+  return out
+end
+
+local function loadDedicatedFavorites(fallbackTable)
+  if FAV_FILE and json and json.decode then
+    for _, path in ipairs({FAV_FILE, FAV_BAK}) do
+      if path then
+        local ok, f = pcall(io.open, path, "r")
+        if ok and f then
+          local txt = f:read("*a")
+          f:close()
+          if txt and txt ~= "" then
+            local decOk, parsed = pcall(json.decode, txt)
+            if decOk and type(parsed) == "table" then
+              local favs = normalizeFavTable(parsed.favorites or parsed)
+              if next(favs) ~= nil then return favs end
+            end
+          end
+        end
+      end
+    end
+  end
+  return normalizeFavTable(fallbackTable)
+end
+
+local function saveDedicatedFavorites(favs)
+  if not FAV_FILE or not (json and json.encode) then return end
+  pcall(function()
+    local payload = json.encode({version=1, favorites=favs or {}})
+    if not payload or payload == "" then return end
+    -- Respaldar copia previa valida en .bak antes de sobrescribir
+    local rf = io.open(FAV_FILE, "r")
+    if rf then
+      local prev = rf:read("*a")
+      rf:close()
+      if prev and #prev > 2 then
+        local bf = io.open(FAV_BAK, "w")
+        if bf then bf:write(prev); bf:close() end
+      end
+    end
+    local wf = io.open(FAV_FILE, "w")
+    if wf then wf:write(payload); wf:close() end
+  end)
+end
+
+local initFavorites = loadDedicatedFavorites(savedPal.favorites)
+if next(initFavorites) ~= nil and FAV_FILE then
+  local okExist, ef = pcall(io.open, FAV_FILE, "r")
+  if okExist and ef then ef:close() else saveDedicatedFavorites(initFavorites) end
+end
+
 local state = {
   baseFg = C.toRgb(app.fgColor),
   baseBg = C.toRgb(app.bgColor),
@@ -527,7 +591,7 @@ local state = {
     lastBridge = nil,
     uniqueCount = 0,
     customEdited = false,
-    favorites = (type(savedPal.favorites) == "table") and savedPal.favorites or {},
+    favorites = initFavorites,
     importedPalette = nil,
   },
 }
@@ -2329,9 +2393,100 @@ function P.saveFavoriteSlot(slotIdx)
     preview[#preview + 1] = {r=col.red, g=col.green, b=col.blue}
   end
   pst.favorites[slotIdx] = { count=#preview, cells=cells, preview=preview }
+  saveDedicatedFavorites(pst.favorites)
   F.savePrefs()
   P.repaint()
   return slotIdx
+end
+
+function P.exportFavoritesJson()
+  if not (json and json.encode) then return end
+  local defPath = "goblind_palettes.json"
+  pcall(function()
+    local home = os.getenv("USERPROFILE") or os.getenv("HOME") or ""
+    if home ~= "" then
+      local desk = app.fs.joinPath(home, "Desktop")
+      if app.fs.isDirectory(desk) then defPath = app.fs.joinPath(desk, defPath) end
+    end
+  end)
+  local d = Dialog{ title=tr("Exportar respaldo de Favoritas", "Export Favorites backup") }
+  d:file{ id="path", label=tr("Archivo", "File"), filename=defPath, save=true, filetypes={"json"} }
+  d:button{ id="ok", text=tr("Exportar", "Export") }
+  d:button{ id="cancel", text=tr("Cancelar", "Cancel") }
+  d:show{ wait=true }
+  if not (d.data and d.data.ok and d.data.path and d.data.path ~= "") then return end
+  local out = d.data.path
+  if out:lower():sub(-5) ~= ".json" then out = out .. ".json" end
+  local ok, err = pcall(function()
+    local f = assert(io.open(out, "w"))
+    f:write(json.encode({version=1, favorites=state.pal.favorites or {}}))
+    f:close()
+  end)
+  if ok then
+    app.alert(tr("Favoritas exportadas:\n", "Favorites exported:\n") .. out)
+  else
+    app.alert(tr("No se pudo exportar: ", "Export failed: ") .. tostring(err))
+  end
+end
+
+function P.importFavoritesJson()
+  if not (json and json.decode) then return end
+  local d = Dialog{ title=tr("Importar respaldo de Favoritas", "Import Favorites backup") }
+  d:file{ id="path", label=tr("Archivo", "File"), open=true, filetypes={"json"} }
+  d:button{ id="ok", text=tr("Importar", "Import") }
+  d:button{ id="cancel", text=tr("Cancelar", "Cancel") }
+  d:show{ wait=true }
+  if not (d.data and d.data.ok and d.data.path and d.data.path ~= "") then return end
+  local ok, loaded = pcall(function()
+    local f = assert(io.open(d.data.path, "r"))
+    local raw = f:read("*a")
+    f:close()
+    local parsed = json.decode(raw)
+    return normalizeFavTable(parsed and (parsed.favorites or parsed))
+  end)
+  if not ok or type(loaded) ~= "table" or next(loaded) == nil then
+    app.alert(tr("Archivo de favoritas invalido o vacio.", "Invalid or empty favorites file."))
+    return
+  end
+  state.pal.favorites = loaded
+  saveDedicatedFavorites(loaded)
+  F.savePrefs()
+  P.repaint()
+end
+
+function P.exportSlotGpl(slotIdx)
+  local entry = state.pal.favorites[slotIdx]
+  if not entry or not entry.preview or #entry.preview == 0 then return end
+  local defPath = "paleta_fav_" .. tostring(slotIdx) .. ".gpl"
+  pcall(function()
+    local home = os.getenv("USERPROFILE") or os.getenv("HOME") or ""
+    if home ~= "" then
+      local desk = app.fs.joinPath(home, "Desktop")
+      if app.fs.isDirectory(desk) then defPath = app.fs.joinPath(desk, defPath) end
+    end
+  end)
+  local d = Dialog{ title=tr("Exportar paleta (.gpl)", "Export palette (.gpl)") }
+  d:file{ id="path", label=tr("Archivo", "File"), filename=defPath, save=true, filetypes={"gpl"} }
+  d:button{ id="ok", text=tr("Guardar .gpl", "Save .gpl") }
+  d:button{ id="cancel", text=tr("Cancelar", "Cancel") }
+  d:show{ wait=true }
+  if not (d.data and d.data.ok and d.data.path and d.data.path ~= "") then return end
+  local out = d.data.path
+  if out:lower():sub(-4) ~= ".gpl" then out = out .. ".gpl" end
+  local lines = {"GIMP Palette", "Name: GoblinD Fav " .. tostring(slotIdx), "#"}
+  for _, c in ipairs(entry.preview) do
+    lines[#lines + 1] = string.format("%3d %3d %3d\t#%02X%02X%02X", c.r, c.g, c.b, c.r, c.g, c.b)
+  end
+  local ok, err = pcall(function()
+    local f = assert(io.open(out, "w"))
+    f:write(table.concat(lines, "\n") .. "\n")
+    f:close()
+  end)
+  if ok then
+    app.alert(tr("Paleta .gpl guardada:\n", ".gpl palette saved:\n") .. out)
+  else
+    app.alert(tr("No se pudo guardar: ", "Save failed: ") .. tostring(err))
+  end
 end
 
 local MAX_FAVS = 12
@@ -2412,10 +2567,11 @@ function P.openFavoritesPopup()
           local numTxt = tostring(i)
           gc:fillText(numTxt, (i < 10) and 10 or 7, ry + 8)
 
-          local saveR = Rectangle(bodyW - 108, ry + 4, 46, 18)
-          local loadR = Rectangle(bodyW - 60,  ry + 4, 42, 18)
+          local saveR = Rectangle(bodyW - 138, ry + 4, 46, 18)
+          local loadR = Rectangle(bodyW - 90,  ry + 4, 42, 18)
+          local gplR  = Rectangle(bodyW - 46,  ry + 4, 28, 18)
           local delR  = Rectangle(bodyW - 16,  ry + 4, 14, 18)
-          zonesF[vis] = {slot=i, save=saveR, load=loadR, del=delR}
+          zonesF[vis] = {slot=i, save=saveR, load=loadR, gpl=gplR, del=delR}
 
           local stripX = 24
           local countW = 24
@@ -2442,7 +2598,8 @@ function P.openFavoritesPopup()
 
           drawBtn(gc, saveR, tr("Guardar", "Save"), false, false)
           drawBtn(gc, loadR, tr("Cargar", "Load"), false, false, entry and PAL.active or PAL.surface)
-          drawBtn(gc, delR, "x", false, false)
+          drawBtn(gc, gplR,  "GPL", false, false)
+          drawBtn(gc, delR,  "x", false, false)
         end
       end
 
@@ -2482,8 +2639,10 @@ function P.openFavoritesPopup()
         if z then
           if contains(ev.x, ev.y, z.save) then saveSlot(z.slot); return
           elseif contains(ev.x, ev.y, z.load) then loadSlot(z.slot); return
+          elseif contains(ev.x, ev.y, z.gpl) then P.exportSlotGpl(z.slot); return
           elseif contains(ev.x, ev.y, z.del) then
             pst.favorites[z.slot] = nil
+            saveDedicatedFavorites(pst.favorites)
             F.savePrefs()
             if favDlg then favDlg:repaint() end
             return
@@ -2501,6 +2660,16 @@ function P.openFavoritesPopup()
         end
       end
     end,
+  }
+  favDlg:button{
+    id="expJson",
+    text=tr("Exportar respaldo (.json)", "Export backup (.json)"),
+    onclick=function() P.exportFavoritesJson() end,
+  }
+  favDlg:button{
+    id="impJson",
+    text=tr("Importar respaldo (.json)", "Import backup (.json)"),
+    onclick=function() P.importFavoritesJson(); if favDlg then favDlg:repaint() end end,
   }
   favDlg:show{wait=true}
 end
