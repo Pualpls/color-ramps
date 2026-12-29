@@ -819,8 +819,8 @@ local FAM_ANCHORS = {
   ochre  = {h=72,  L=0.61, C=0.116},
   gold   = {h=92,  L=0.83, C=0.160},
   orange = {h=52,  L=0.70, C=0.178},
-  coral  = {h=24,  L=0.68, C=0.178},
-  red    = {h=27,  L=0.52, C=0.208},
+  coral  = {h=36,  L=0.68, C=0.168},
+  red    = {h=24,  L=0.52, C=0.208},
   wine   = {h=10,  L=0.33, C=0.125},
   pink   = {h=348, L=0.71, C=0.158},
   lilac  = {h=296, L=0.74, C=0.102},
@@ -1108,8 +1108,8 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
 
   local seen = {}
   local seenLabs = {}
-  -- Distancia perceptual minima estricta para pixel art (evita tonos casi repetidos incluso con 20 familias)
-  local minDist = (N <= 16) and 0.072 or ((N <= 28) and 0.060 or ((N <= 44) and 0.050 or 0.040))
+  -- Distancia perceptual minima equilibrada: evita duplicados reales sin romper nunca el orden de valor de las rampas
+  local minDist = (N <= 16) and 0.046 or ((N <= 28) and 0.038 or ((N <= 44) and 0.032 or 0.024))
   local minDistSq = minDist * minDist
   local function nearestDistSq(L, a, b)
     local best = math.huge
@@ -1133,18 +1133,17 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
       local C0 = math.sqrt(a0 * a0 + b0 * b0)
       local bestCol, bestK, bestD2 = col, k, nearestDistSq(L0, a0, b0)
       local found = false
-      -- Busqueda radial estructurada alrededor del color original (luz + croma + matiz) sin derivar a ciegas
-      local dLs = {0, 0.032, -0.032, 0.058, -0.058, 0.088, -0.088, 0.120, -0.120}
-      local cMuls = (C0 < 0.04) and {1.0, 1.55, 0.45, 2.20} or {1.0, 1.24, 0.74, 1.48, 0.52}
-      local hDegs = {0, 14, -14, 28, -28, 45, -45}
-      for _, hDeg in ipairs(hDegs) do
-        local rad = math.rad(hDeg)
-        local cs, sn = math.cos(rad), math.sin(rad)
-        local ra, rb = a0 * cs - b0 * sn, a0 * sn + b0 * cs
+      -- Busqueda suave que preserva la jerarquia de valor (dL acotado <= 0.024) y ajusta croma/matiz para no invertir grises
+      local dLs = {0, 0.012, -0.012, 0.022, -0.022}
+      local cMuls = (C0 < 0.04) and {1.0, 1.35, 0.65, 1.75} or {1.0, 1.18, 0.80, 1.36, 0.64}
+      local hDegs = {0, 8, -8, 16, -16, 26, -26}
+      for _, dL in ipairs(dLs) do
         for _, cm in ipairs(cMuls) do
-          local ca, cb = ra * cm, rb * cm
-          for _, dL in ipairs(dLs) do
+          for _, hDeg in ipairs(hDegs) do
             if not (hDeg == 0 and cm == 1.0 and dL == 0) then
+              local rad = math.rad(hDeg)
+              local cs, sn = math.cos(rad), math.sin(rad)
+              local ca, cb = (a0 * cs - b0 * sn) * cm, (a0 * sn + b0 * cs) * cm
               local cand = gamutLabColor(clamp(L0 + dL, 0.04, 0.985), ca, cb, 1.0)
               local ck = C.rgbKey(cand)
               if not seen[ck] then
