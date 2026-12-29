@@ -940,6 +940,7 @@ end
 local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local N = clamp(round(totalColors or 24), 3, 64)
   local bPct = clamp(round(bridgePct or 65), 0, 100)
+  local conn = bPct / 100
   local rnd = seededRng(seed)
   local first = (seed or 1) == 1
   local hasGray   = famsMap.gray == true
@@ -949,6 +950,8 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local hasOrange = famsMap.orange == true
   local hasPink   = famsMap.pink == true
   local hasViolet = famsMap.violet == true
+  -- Fuerza de influencia armonica escala con Conexion % (bajo = familias mas puras/separadas; alto = mundo muy cohesionado)
+  local infl = 0.35 + 0.85 * conn
   local prof = {
     darkH  = first and (hasViolet and 290 or (hasPink and 274 or (hasOlive and 246 or 262)))
              or ((hasViolet and 276 or (hasPink and 264 or (hasOlive and 238 or 252))) + rnd() * 28),
@@ -966,48 +969,52 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local d = FAM_ANCHORS[id]
     local jh = first and 0 or ((rnd() - 0.5) * 12)
     local jl = first and 0 or ((rnd() - 0.5) * 0.05)
-    -- Influencia armonica entre familias: Viol., Oliva, Piel, Naranja y Rosa tinen sutilmente al resto
+    -- Influencia armonica entre familias (escalada por Conexion %)
     local hShift, cMul = 0, 1.0
     if hasViolet then
-      if id == "blue" then hShift = hShift + 10
-      elseif id == "red" then hShift = hShift - 6 end
+      if id == "blue" then hShift = hShift + 10 * infl
+      elseif id == "red" then hShift = hShift - 6 * infl end
     end
     if hasOlive then
-      if id == "green" then hShift = hShift - 14; cMul = cMul * 0.86
-      elseif id == "gold" then hShift = hShift - 6; cMul = cMul * 0.92
-      elseif id == "earth" then hShift = hShift + 7
-      elseif id == "cyan" then hShift = hShift - 8; cMul = cMul * 0.92 end
+      if id == "green" then hShift = hShift - 14 * infl; cMul = cMul * C.lerp(1.0, 0.84, conn)
+      elseif id == "gold" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn)
+      elseif id == "earth" then hShift = hShift + 8 * infl
+      elseif id == "cyan" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn) end
     end
     if hasSkin then
-      if id == "earth" then hShift = hShift - 6; cMul = cMul * 0.94
-      elseif id == "red" then hShift = hShift + 5; cMul = cMul * 0.95
-      elseif id == "gold" then hShift = hShift - 8; cMul = cMul * 0.94 end
+      if id == "earth" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.92, conn)
+      elseif id == "red" then hShift = hShift + 5 * infl; cMul = cMul * C.lerp(1.0, 0.94, conn)
+      elseif id == "gold" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.93, conn) end
     end
     if hasOrange then
-      if id == "gold" then hShift = hShift - 10
-      elseif id == "red" then hShift = hShift + 8
-      elseif id == "earth" then hShift = hShift - 7 end
+      if id == "gold" then hShift = hShift - 10 * infl
+      elseif id == "red" then hShift = hShift + 8 * infl
+      elseif id == "earth" then hShift = hShift - 7 * infl end
     end
     if hasPink then
-      if id == "red" then hShift = hShift - 10
-      elseif id == "violet" then hShift = hShift + 12
-      elseif id == "blue" then hShift = hShift + 6 end
+      if id == "red" then hShift = hShift - 10 * infl
+      elseif id == "violet" then hShift = hShift + 12 * infl
+      elseif id == "blue" then hShift = hShift + 6 * infl end
     end
     fam[id] = {id=id, h=(d.h + hShift + jh) % 360, L=clamp(d.L + jl, 0.35, 0.9), C=d.C * prof.satMul * cMul}
   end
 
+  -- Con Conexion alta (>= 80%), los acentos (Oliva/Piel/Rosa) se tejen directo en el anillo para maxima cohesion sin ramas redundantes
+  local mergeAccents = (conn >= 0.80)
   local cool, warm = {}, {}
   for _, id in ipairs(COOL_ORDER) do if famsMap[id] then cool[#cool + 1] = fam[id] end end
-  for _, id in ipairs(WARM_ORDER) do if famsMap[id] then warm[#warm + 1] = fam[id] end end
-  -- Ramas independientes para organicos/especiales cuando conviven con familias cromáticas principales
-  local oliveSeparate  = hasOlive and (#cool > 0)
-  if hasOlive and #cool == 0 then cool[#cool + 1] = fam.olive end
+  local oliveSeparate  = hasOlive and (#cool > 0) and not mergeAccents
+  if hasOlive and (#cool == 0 or mergeAccents) then cool[#cool + 1] = fam.olive end
+
+  if famsMap.gold then warm[#warm + 1] = fam.gold end
+  local skinSeparate   = hasSkin and ((famsMap.gold or famsMap.orange or famsMap.red) == true) and not mergeAccents
+  if hasSkin and not skinSeparate then warm[#warm + 1] = fam.skin end
+  if famsMap.orange then warm[#warm + 1] = fam.orange end
+  if famsMap.red then warm[#warm + 1] = fam.red end
+  local pinkSeparate   = hasPink and ((famsMap.gold or famsMap.orange or famsMap.red) == true) and not mergeAccents
+  if hasPink and not pinkSeparate then warm[#warm + 1] = fam.pink end
   local earthSeparate  = hasEarth and (#warm > 0)
   if hasEarth and #warm == 0 then warm[#warm + 1] = fam.earth end
-  local skinSeparate   = hasSkin and (#warm > 0)
-  if hasSkin and #warm == 0 then warm[#warm + 1] = fam.skin end
-  local pinkSeparate   = hasPink and (#warm > 0)
-  if hasPink and #warm == 0 then warm[#warm + 1] = fam.pink end
   local violetSeparate = hasViolet and (#warm > 0)
   if hasViolet and #warm == 0 then warm[#warm + 1] = fam.violet end
   local nChrom = #cool + #warm
@@ -1017,7 +1024,9 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
 
   local seen = {}
   local seenLabs = {}
-  local minDistSq = (N >= 52) and (0.022 * 0.022) or (0.030 * 0.030)
+  -- Distancia perceptual minima dinamica para eliminar duplicidades visuales
+  local minDist = (N <= 24) and 0.044 or ((N <= 40) and 0.036 or 0.026)
+  local minDistSq = minDist * minDist
   local function isTooClose(col, k)
     if seen[k] then return true end
     local L, a, b = C.rgbToLab(col)
@@ -1097,10 +1106,13 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
 
   if bPct == 0 or nChrom == 0 then return independent() end
 
-  -- Reparto del presupuesto (identico para Red y Arbol: Arbol es Red girado 90 grados)
+  -- Reparto del presupuesto realmente controlado por Conexion % (conn = 0.01..1.0):
+  -- Bajo % -> anillo compacto + mayoria en ramas independientes limpias.
+  -- Alto % -> anillo amplio que absorbe hasta el 100% de los colores evitando ramas redundantes/duplicadas.
   local avail = N - 2
-  local G = hasGray and clamp(round(avail * 0.2), 2, 9) or 0
-  local ringShare = 0.40 + 0.60 * (bPct / 100)
+  local grayFrac = C.lerp(0.06, 0.22, conn)
+  local G = hasGray and clamp(round(avail * grayFrac), 1, 9) or 0
+  local ringShare = C.lerp(0.24, 1.00, conn)
   local ringBudget = math.max(0, avail - G) * ringShare
   local Ad = (#cool > 0) and (ringBudget * #cool / nChrom) or 0
   local Bd = (#warm > 0) and (ringBudget * #warm / nChrom) or 0
@@ -1109,9 +1121,9 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local mn = math.huge
     if Ad > 0 then mn = math.min(mn, Ad) end
     if Bd > 0 then mn = math.min(mn, Bd) end
-    W = clamp(round(mn * 0.45), 1, 9)
+    W = clamp(round(mn * C.lerp(0.32, 0.56, conn)), 1, 12)
   end
-  local kMin = hasGray and 2 or 1
+  local kMin = 1
   local capA = (#warm == 0) and 8 or 5
   local capB = (#cool == 0) and 8 or 5
   local kA = (#cool > 0) and clamp(round((Ad - W) / 2), kMin, capA) or 0
@@ -1121,6 +1133,41 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   end
   local function ringSize()
     return 2 + G + ((kA > 0) and (2 * kA + W) or 0) + ((kB > 0) and (2 * kB + W) or 0)
+  end
+  -- Si Conexion % es muy alto (>= 85%), expandir el anillo todo lo posible para evitar sobrantes duplicados
+  if conn >= 0.85 then
+    local targetRing = round(N * C.lerp(0.86, 1.0, (conn - 0.85) / 0.15))
+    while ringSize() < targetRing do
+      local grew = false
+      if kA > 0 and kA < capA and (kA + kB < 10) and (kB == 0 or kA <= kB) and (ringSize() + 2 <= targetRing) then
+        kA = kA + 1; grew = true
+      elseif kB > 0 and kB < capB and (kA + kB < 10) and (ringSize() + 2 <= targetRing) then
+        kB = kB + 1; grew = true
+      else
+        local stepW = (hasGray and 1 or 0) + ((kA > 0) and 1 or 0) + ((kB > 0) and 1 or 0)
+        local maxW = hasGray and 9 or 12
+        if W < maxW and (ringSize() + stepW <= targetRing) then
+          W = W + 1
+          if hasGray then G = W end
+          grew = true
+        end
+      end
+      if not grew then
+        -- Ajuste fino de paridad (+1 neto: -1 en W/G [-3] y +2 en kA/kB [+4]) para evitar rama suelta de 1 color al 100%
+        if hasGray and W > 2 and (ringSize() + 1 == targetRing) and (kA + kB + 2 <= 10) then
+          local canA = (kA > 0 and kA + 1 <= capA)
+          local canB = (kB > 0 and kB + 1 <= capB)
+          if canA and canB then
+            W = W - 1; G = W; kA = kA + 1; kB = kB + 1
+          elseif kA > 0 and kA + 2 <= capA then
+            W = W - 1; G = W; kA = kA + 2
+          elseif kB > 0 and kB + 2 <= capB then
+            W = W - 1; G = W; kB = kB + 2
+          end
+        end
+        break
+      end
+    end
   end
   while ringSize() > N do
     if kA > kMin and kA >= kB then kA = kA - 1
@@ -1163,17 +1210,18 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     return independent()
   end
 
-  -- Reservar espacio moderado para ramas independientes: Tierra/Viol. (3), acentos Piel/Oliva/Rosa (2) para no invadir
+  -- Reservar espacio para ramas independientes inversamente proporcional a Conexion %
   local coreSep   = (earthSeparate and 1 or 0) + (violetSeparate and 1 or 0)
   local accentSep = (skinSeparate and 1 or 0) + (oliveSeparate and 1 or 0) + (pinkSeparate and 1 or 0)
   local sepCount  = coreSep + accentSep
-  local wantRes   = coreSep * 3 + accentSep * 2
-  local minBranchReserve = (N >= 14 and sepCount > 0) and math.min(wantRes, math.floor(N * 0.30)) or 0
-  while ringSize() > (N - minBranchReserve) and (N - minBranchReserve) >= 8 do
+  local wantRes   = (conn >= 0.85) and 0 or (coreSep * 3 + accentSep * 2)
+  local maxResFrac = C.lerp(0.55, 0.0, clamp((conn - 0.15) / 0.70, 0, 1))
+  local minBranchReserve = (N >= 14 and sepCount > 0 and wantRes > 0) and math.min(wantRes, math.floor(N * maxResFrac)) or 0
+  while ringSize() > (N - minBranchReserve) and (N - minBranchReserve) >= 6 do
     if kA > kMin and kA >= kB then kA = kA - 1
     elseif kB > kMin then kB = kB - 1
     elseif kA > kMin then kA = kA - 1
-    elseif W > 2 then
+    elseif W > 1 then
       W = W - 1
       if hasGray then G = W end
     else break end
@@ -1387,31 +1435,28 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
             {L=pole.L + 0.05, C=math.max(pole.C, ef.C * 0.52), H=ef.h - 14},
           }
         elseif isSkinTone then
-          -- Piel sutil conectada al nodo padre: se funde desde la luz/calido vecino hacia durazno-terracota suave
+          -- Piel: identidad clara durazno-piel (calida, luminosa y distinta de Oro/Tierra)
           local sf = fam.skin
-          local hStart = shiftTowardHue(H0, sf.h + 10, 32)
           keys = {
-            {L=math.min(0.86, math.max(0.74, L0)), C=C.lerp(C0, sf.C * 0.74, 0.65), H=hStart},
-            {L=sf.L, C=sf.C * 0.92, H=sf.h},
-            {L=0.48, C=sf.C * 0.85, H=sf.h - 14},
+            {L=0.86, C=sf.C * 0.78, H=sf.h + 10},
+            {L=sf.L, C=sf.C * 0.96, H=sf.h},
+            {L=0.49, C=sf.C * 0.86, H=sf.h - 14},
           }
         elseif isOliveMoss then
-          -- Oliva/Musgo sutil conectado al nodo verde/frio vecino: deriva organicamente hacia musgo oscuro
+          -- Oliva/Musgo: identidad clara musgo-oliva organico (distinto de Verde esmeralda)
           local of = fam.olive
-          local hStart = shiftTowardHue(H0, of.h, 28)
           keys = {
-            {L=math.min(0.76, math.max(0.60, L0 - 0.04)), C=C.lerp(C0, of.C * 0.86, 0.65), H=hStart},
-            {L=of.L, C=of.C * 0.92, H=of.h},
-            {L=0.31, C=of.C * 0.62, H=of.h + 14},
+            {L=0.75, C=of.C * 0.90, H=of.h - 6},
+            {L=of.L, C=of.C * 0.98, H=of.h},
+            {L=0.31, C=of.C * 0.68, H=of.h + 10},
           }
         elseif isPinkRose then
-          -- Rosa sutil conectado al nodo rojo/violeta vecino: acento frambuesa -> rosa pastel sin invadir
+          -- Rosa: identidad clara rosa-frambuesa limpia (distinto de Rojo y Violeta)
           local pf = fam.pink
-          local hStart = shiftTowardHue(H0, pf.h, 30)
           keys = {
-            {L=math.max(0.44, math.min(0.58, L0)), C=C.lerp(C0, pf.C * 0.86, 0.65), H=hStart},
-            {L=pf.L, C=pf.C * 0.90, H=pf.h},
-            {L=0.86, C=pf.C * 0.56, H=(pf.h + 8) % 360},
+            {L=0.46, C=pf.C * 0.92, H=(pf.h - 10) % 360},
+            {L=pf.L, C=pf.C * 0.98, H=pf.h},
+            {L=0.87, C=pf.C * 0.62, H=(pf.h + 6) % 360},
           }
         elseif isVioletClean then
           -- Violeta armonizado (si Rosa ya esta aparte, conserva acento lila-orquidea; si no, florece hacia rosado)
