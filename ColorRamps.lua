@@ -20,12 +20,25 @@ if _G.__ESTUDIO_COLOR_DLG then
 end
 
 if _G.__RAMPAS_COLOR_DLG then
+  -- Un cierre y reapertura rapidos son normales. Reservar el rescate para dos ciclos.
+  local now=os.time()
+  local lastOpen=_G.__RAMPAS_COLOR_REOPENED
+  _G.__RAMPAS_COLOR_CLOSED_AT=now
+  _G.__RAMPAS_COLOR_RESCUE=lastOpen and now-lastOpen<=2
+  _G.__RAMPAS_COLOR_REOPENED=nil
   local prev = _G.__RAMPAS_COLOR_DLG
   if _G.__RAMPAS_COLOR_SAVE then pcall(_G.__RAMPAS_COLOR_SAVE) end
   _G.__RAMPAS_COLOR_DLG, _G.__RAMPAS_COLOR_SAVE = nil, nil
   pcall(function() prev:close() end)
   return
 end
+local closedAt=_G.__RAMPAS_COLOR_CLOSED_AT
+local quickOpen=closedAt and os.time()-closedAt<=2
+local recoverWindow=quickOpen and _G.__RAMPAS_COLOR_RESCUE
+_G.__RAMPAS_COLOR_REOPENED=quickOpen and not recoverWindow and os.time() or nil
+_G.__RAMPAS_COLOR_CLOSED_AT=nil
+_G.__RAMPAS_COLOR_RESCUE=nil
+
 
 --------------------------------------------------------------------------------
 -- Idioma compartido entre scripts de GoblinD (ES / EN)
@@ -519,7 +532,9 @@ local function loadDedicatedFavorites(fallbackTable)
             local decOk, parsed = pcall(json.decode, txt)
             if decOk and type(parsed) == "table" then
               local favs = normalizeFavTable(parsed.favorites or parsed)
-              if next(favs) ~= nil then return favs end
+              -- Una lista vacia guardada por el usuario tiene prioridad sobre .bak.
+              if next(favs) ~= nil or (type(parsed.favorites) == "table"
+                  and next(parsed.favorites) == nil) then return favs end
             end
           end
         end
@@ -604,6 +619,16 @@ local state = {
 local dlg, palDlg, boundsTimer, fgListener, bgListener, siteListener, spriteListener
 local watchedSprite = nil
 local closing, internalColorSet = false, false
+-- Una posicion fuera del editor puede corresponder a un segundo monitor.
+local function fitSavedWindow(win, recover)
+  local ok,single=pcall(function() return app.preferences.experimental.multiple_windows==false end)
+  if not recover and not (ok and single) then return end
+  local b=win.bounds
+  local w,h=app.window.width,app.window.height
+  if not b or w<=0 or h<=0 then return end
+  if b.x>=0 and b.y>=0 and b.x+b.width<=w and b.y+b.height<=h then return end
+  win.bounds=Rectangle(math.max(0,(w-b.width)//2),math.max(0,(h-b.height)//2),b.width,b.height)
+end
 local savedPos = (type(saved.x) == "number" and type(saved.y) == "number"
   and math.abs(saved.x) <= 16000 and math.abs(saved.y) <= 16000)
   and {x=round(saved.x), y=round(saved.y)} or nil
@@ -868,6 +893,108 @@ end
 
 -- Trayectoria fina entre keyframes {L, C, H}; devuelve puntos y distancia acumulada perceptual.
 -- Si faltan familias intermedias (gap grande), interpola por cuerda (a,b) para NO inventar matices no elegidos.
+-- Tinte dirigido: cada tono pertenece a una rampa, no al color mas cercano
+-- de toda la paleta. Los polos compartidos se conservan como referencias.
+function P.tintSettings(raw)
+  local cfg = {enabled=false, limit=45, links={}}
+  if type(raw) ~= "table" then return cfg end
+  cfg.enabled = raw.enabled == true
+  cfg.target, cfg.source = raw.target, raw.source
+  cfg.limit = clamp(round(tonumber(raw.limit) or 45), 0, 100)
+  if type(raw.links) == "table" then
+    for dst, row in pairs(raw.links) do
+      if DEFAULT_FAMS[dst] ~= nil and type(row) == "table" then
+        for src, zones in pairs(row) do
+          if src ~= dst and DEFAULT_FAMS[src] ~= nil and type(zones) == "table" then
+            local v = {}
+            for j = 1, 3 do v[j] = clamp(round(tonumber(zones[j] or zones[tostring(j)]) or 0), 0, 100) end
+            if v[1]+v[2]+v[3] > 0 then
+              cfg.links[dst] = cfg.links[dst] or {}
+              cfg.links[dst][src] = v
+            end
+          end
+        end
+      end
+    end
+  end
+  return cfg
+end
+state.pal.tint = P.tintSettings(savedPal.tint)
+
+-- Guardar el origen de cada muestra antes de la consolidacion de ramas.
+function P.tagTones(data, colors, family, keys, indices, partner)
+  if not data.tones then return end
+  for i = 1, #colors do
+    local owner, distance = family, math.huge
+    if indices then
+      for j, key in ipairs(keys) do
+        local d = indices[j] and math.abs(indices[j] - i)
+        if key.fam and d and d < distance then owner, distance = key.fam, d end
+      end
+    elseif partner then
+      local L = C.rgbToLab(colors[i])
+      if math.abs(L - FAM_ANCHORS[partner].L) < math.abs(L - FAM_ANCHORS[family].L) then
+        owner = partner
+      end
+    end
+    if owner then
+      data.tones[#data.tones+1] = {row=colors, index=i, family=owner}
+    end
+  end
+end
+
+-- Interpolar los tres controles a lo largo del valor real de la familia.
+-- Todas las fuentes parten de la misma base. La suma se limita una sola vez.
+function P.tintColor(col, zone, links, limit)
+  if not links or limit == 0 then return col end
+  local L, a, b = C.rgbToLab(col)
+  local sum, da, db = 0, 0, 0
+  for _, def in ipairs(FAMILIES) do
+    local amounts = links[def.id]
+    if amounts then
+      local w = zone < 0 and C.lerp(amounts[2], amounts[1], -zone)
+                          or C.lerp(amounts[2], amounts[3], zone)
+      local anchor = FAM_ANCHORS[def.id]
+      local hue = anchor and math.rad(anchor.h) or 0
+      local chroma = anchor and anchor.C or 0
+      da = da + w * (chroma * math.cos(hue) - a)
+      db = db + w * (chroma * math.sin(hue) - b)
+      sum = sum + w
+    end
+  end
+  if sum == 0 then return col end
+  local scale = math.min(sum, limit) / (100 * sum)
+  return withTargetLuma(gamutLabColor(L, a + da * scale, b + db * scale, 1), C.luma(col))
+end
+
+function P.tintSet(data, tint)
+  if not data.tones then return data end
+  local ranges, used = {}, {}
+  for _, tone in ipairs(data.tones) do
+    local col = tone.base or tone.row[tone.index]
+    tone.row[tone.index] = col
+    tone.base = col
+    tone.y = C.luma(col)
+    used[C.rgbKey(col)] = true
+    local r = ranges[tone.family] or {lo=255, hi=0}
+    r.lo, r.hi = math.min(r.lo, tone.y), math.max(r.hi, tone.y)
+    ranges[tone.family] = r
+  end
+  for _, pole in ipairs({data.dark, data.light}) do used[C.rgbKey(pole)] = true end
+  for _, tone in ipairs(data.tones) do
+    local r = ranges[tone.family]
+    local span = r.hi - r.lo
+    tone.zone = span > 1 and (2 * (tone.y - r.lo) / span - 1) or 0
+    local col = tint.enabled and P.tintColor(tone.base, tone.zone, tint.links[tone.family], tint.limit) or tone.base
+    -- Si dos tonos se redondean al mismo RGB, conservar el tono original.
+    if not used[C.rgbKey(col)] then
+      tone.row[tone.index] = col
+      used[C.rgbKey(col)] = true
+    end
+  end
+  return data
+end
+
 local function buildFinePath(keys)
   local pts = {}
   local SUB = 36
@@ -921,7 +1048,7 @@ local function pickAt(pts, cum, s)
 end
 
 -- n colores interiores a distancia pareja (sin incluir los extremos)
-local function sampleInterior(keys, n)
+local function sampleInterior(keys, n, positions)
   local out, keyIdx = {}, {}
   local pts, cum = buildFinePath(keys)
   local total = cum[#cum]
@@ -939,16 +1066,22 @@ local function sampleInterior(keys, n)
         if d < bd then bd, best = d, k end
       end
       keyIdx[pts[i].key] = best
+      if positions and total > 0 then positions[pts[i].key] = cum[i] * (n + 1) / total end
     end
   end
   return out, keyIdx, total
 end
 
 -- n colores incluyendo ambos extremos
-local function sampleInclusive(keys, n)
+local function sampleInclusive(keys, n, positions)
   local pts, cum = buildFinePath(keys)
   local total = cum[#cum]
   local out = {}
+  if positions then
+    for i, pt in ipairs(pts) do
+      if pt.key then positions[pt.key] = (n == 1 or total == 0) and 1 or 1 + (n - 1) * cum[i] / total end
+    end
+  end
   if n == 1 then
     out[1] = pickAt(pts, cum, total * 0.5)
     return out
@@ -958,10 +1091,11 @@ local function sampleInclusive(keys, n)
 end
 
 -- Fase 1: conjunto exacto de N colores (independiente del layout Red/Arbol/Sueltas)
-local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
+local function generatePaletteSet(totalColors, famsMap, seed, bridgePct, tint)
   local N = clamp(round(totalColors or 24), 3, 64)
   local bPct = clamp(round(bridgePct or 65), 0, 100)
   local conn = bPct / 100
+  local directed = tint and tint.enabled
   local rnd = seededRng(seed)
   local first = (seed or 1) == 1
   local hasGray   = famsMap.gray == true
@@ -1000,63 +1134,66 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     local jl = first and 0 or ((rnd() - 0.5) * 0.05)
     -- Influencia armonica entre familias (escalada por Conexion %)
     local hShift, cMul, lShift = 0, 1.0, 0
-    if hasViolet then
-      if id == "blue" then hShift = hShift + 10 * infl
-      elseif id == "red" then hShift = hShift - 6 * infl end
-    end
-    if hasIndigo then
-      if id == "blue" then hShift = hShift + 12 * infl
-      elseif id == "violet" then hShift = hShift - 8 * infl end
-    end
-    if hasSteel then
-      if id == "blue" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.88, conn)
-      elseif id == "cyan" then hShift = hShift + 6 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn) end
-    end
-    if hasMint then
-      if id == "cyan" then hShift = hShift - 10 * infl
-      elseif id == "green" then hShift = hShift + 10 * infl end
-    end
-    if hasOlive then
-      if id == "green" then hShift = hShift - 14 * infl; cMul = cMul * C.lerp(1.0, 0.84, conn)
-      elseif id == "gold" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn)
-      elseif id == "earth" then hShift = hShift + 8 * infl
-      elseif id == "cyan" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn) end
-    end
-    if hasSand then
-      if id == "earth" then hShift = hShift + 6 * infl; cMul = cMul * C.lerp(1.0, 0.92, conn)
-      elseif id == "gold" then hShift = hShift - 5 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn) end
-    end
-    if hasSkin then
-      if id == "earth" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.92, conn)
-      elseif id == "red" then hShift = hShift + 5 * infl; cMul = cMul * C.lerp(1.0, 0.94, conn)
-      elseif id == "gold" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.93, conn) end
-    end
-    if hasOchre then
-      if id == "gold" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn)
-      elseif id == "earth" then hShift = hShift + 8 * infl; cMul = cMul * C.lerp(1.0, 1.06, conn) end
-    end
-    if hasOrange then
-      if id == "gold" then hShift = hShift - 10 * infl
-      elseif id == "red" then hShift = hShift + 8 * infl
-      elseif id == "earth" then hShift = hShift - 7 * infl end
-    end
-    if hasCoral then
-      if id == "pink" then hShift = hShift + 14 * infl
-      elseif id == "orange" then hShift = hShift - 6 * infl
-      elseif id == "red" then hShift = hShift + 6 * infl end
-    end
-    if hasWine then
-      if id == "red" then hShift = hShift - 8 * infl; lShift = lShift - 0.03 * conn
-      elseif id == "violet" then hShift = hShift + 8 * infl end
-    end
-    if hasPink then
-      if id == "red" then hShift = hShift - 10 * infl
-      elseif id == "violet" then hShift = hShift + 12 * infl
-      elseif id == "blue" then hShift = hShift + 6 * infl end
-    end
-    if hasLilac then
-      if id == "violet" then hShift = hShift + 4 * infl; lShift = lShift + 0.03 * conn
-      elseif id == "blue" then hShift = hShift + 8 * infl end
+    -- En modo dirigido, Conexion distribuye tonos sin sumar los tintes clasicos.
+    if not directed then
+      if hasViolet then
+        if id == "blue" then hShift = hShift + 10 * infl
+        elseif id == "red" then hShift = hShift - 6 * infl end
+      end
+      if hasIndigo then
+        if id == "blue" then hShift = hShift + 12 * infl
+        elseif id == "violet" then hShift = hShift - 8 * infl end
+      end
+      if hasSteel then
+        if id == "blue" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.88, conn)
+        elseif id == "cyan" then hShift = hShift + 6 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn) end
+      end
+      if hasMint then
+        if id == "cyan" then hShift = hShift - 10 * infl
+        elseif id == "green" then hShift = hShift + 10 * infl end
+      end
+      if hasOlive then
+        if id == "green" then hShift = hShift - 14 * infl; cMul = cMul * C.lerp(1.0, 0.84, conn)
+        elseif id == "gold" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn)
+        elseif id == "earth" then hShift = hShift + 8 * infl
+        elseif id == "cyan" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn) end
+      end
+      if hasSand then
+        if id == "earth" then hShift = hShift + 6 * infl; cMul = cMul * C.lerp(1.0, 0.92, conn)
+        elseif id == "gold" then hShift = hShift - 5 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn) end
+      end
+      if hasSkin then
+        if id == "earth" then hShift = hShift - 6 * infl; cMul = cMul * C.lerp(1.0, 0.92, conn)
+        elseif id == "red" then hShift = hShift + 5 * infl; cMul = cMul * C.lerp(1.0, 0.94, conn)
+        elseif id == "gold" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.93, conn) end
+      end
+      if hasOchre then
+        if id == "gold" then hShift = hShift - 8 * infl; cMul = cMul * C.lerp(1.0, 0.90, conn)
+        elseif id == "earth" then hShift = hShift + 8 * infl; cMul = cMul * C.lerp(1.0, 1.06, conn) end
+      end
+      if hasOrange then
+        if id == "gold" then hShift = hShift - 10 * infl
+        elseif id == "red" then hShift = hShift + 8 * infl
+        elseif id == "earth" then hShift = hShift - 7 * infl end
+      end
+      if hasCoral then
+        if id == "pink" then hShift = hShift + 14 * infl
+        elseif id == "orange" then hShift = hShift - 6 * infl
+        elseif id == "red" then hShift = hShift + 6 * infl end
+      end
+      if hasWine then
+        if id == "red" then hShift = hShift - 8 * infl; lShift = lShift - 0.03 * conn
+        elseif id == "violet" then hShift = hShift + 8 * infl end
+      end
+      if hasPink then
+        if id == "red" then hShift = hShift - 10 * infl
+        elseif id == "violet" then hShift = hShift + 12 * infl
+        elseif id == "blue" then hShift = hShift + 6 * infl end
+      end
+      if hasLilac then
+        if id == "violet" then hShift = hShift + 4 * infl; lShift = lShift + 0.03 * conn
+        elseif id == "blue" then hShift = hShift + 8 * infl end
+      end
     end
     fam[id] = {id=id, h=(d.h + hShift + jh) % 360, L=clamp(d.L + jl + lShift, 0.30, 0.90), C=d.C * prof.satMul * cMul}
   end
@@ -1104,7 +1241,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   local nChrom = #cool + #warm
   local dark  = {L=prof.darkL,  C=prof.darkC,  H=prof.darkH}
   local light = {L=prof.lightL, C=prof.lightC, H=prof.lightH}
-  local data = {mode="ring", N=N}
+  local data = {mode="ring", N=N, tones=(directed or (tint and tint.preview)) and {} or nil}
 
   local seen = {}
   local seenLabs = {}
@@ -1206,6 +1343,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
           local H = C.lerp(dark.H, lEnd, t)
           cols[k] = lchColor(L, Cc, H)
         end
+        P.tagTones(data, cols, f.id)
         uniqList(cols)
         data.ramps[#data.ramps + 1] = cols
       elseif f.id == "earth" and earthWithSkin then
@@ -1217,6 +1355,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
           {L=0.88, C=sf.C * 0.72, H=sf.h + 10},
         }
         local cols = sampleInclusive(keys, n)
+        P.tagTones(data, cols, f.id, nil, nil, sf.id)
         uniqList(cols)
         data.ramps[#data.ramps + 1] = cols
       elseif f.id == "violet" and violetWithPink then
@@ -1228,6 +1367,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
           {L=0.88, C=pf.C * 0.58, H=(pf.h + 6) % 360},
         }
         local cols = sampleInclusive(keys, n)
+        P.tagTones(data, cols, f.id, nil, nil, pf.id)
         uniqList(cols)
         data.ramps[#data.ramps + 1] = cols
       else
@@ -1239,11 +1379,12 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
           {L=light.L - 0.03, C=f.C * 0.30, H=f.h + dl * 0.35},
         }
         local cols = sampleInclusive(keys, n)
+        P.tagTones(data, cols, f.id)
         uniqList(cols)
         data.ramps[#data.ramps + 1] = cols
       end
     end
-    return data
+    return P.tintSet(data, tint)
   end
 
   if bPct == 0 or nChrom == 0 then return independent() end
@@ -1343,11 +1484,13 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
       if #warm == 0 or #cool == 0 then
         chain[#chain + 1] = {L=light.L, C=light.C, H=unwrapDown(prev, light.H)}
       end
-      local cols = sampleInclusive(chain, N)
+      local positions = {}
+      local cols = sampleInclusive(chain, N, positions)
+      P.tagTones(data, cols, nil, chain, positions)
       uniqList(cols)
       data.mode = "loose"
       data.ramps = {cols}
-      return data
+      return P.tintSet(data, tint)
     end
     return independent()
   end
@@ -1409,13 +1552,15 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
 
   if A > 0 then
     local keys = routeKeys(dark, cool, light)
-    local cols, keyIdx, total = sampleInterior(keys, A)
+    local positions = directed and {} or nil
+    local cols, keyIdx, total = sampleInterior(keys, A, positions)
     -- Jerarquia estricta de valor en escala de grises (frios ligeramente mas profundos: curva t^1.12)
     for i = 1, A do
       local t = i / (A + 1)
       local targetY = C.lerp(darkY, lightY, t ^ 1.12)
       cols[i] = withTargetLuma(cols[i], targetY)
     end
+    P.tagTones(data, cols, nil, keys, positions or keyIdx)
     uniqList(cols)
     data.cool = cols
     stepSum, stepCnt = stepSum + total, stepCnt + (A + 1)
@@ -1425,13 +1570,15 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
   end
   if B > 0 then
     local keys = routeKeys(light, warm, dark)
-    local cols, keyIdx, total = sampleInterior(keys, B)
+    local positions = directed and {} or nil
+    local cols, keyIdx, total = sampleInterior(keys, B, positions)
     -- Jerarquia estricta de valor en escala de grises (calidos ligeramente mas claros que frios, sin lavar el rojo a salmon)
     for i = 1, B do
       local tFromDark = (B + 1 - i) / (B + 1) -- i=1 cerca de luz, i=B cerca de oscuro
       local targetY = C.lerp(darkY, lightY, tFromDark ^ 1.0)
       cols[i] = withTargetLuma(cols[i], targetY)
     end
+    P.tagTones(data, cols, nil, keys, positions or keyIdx)
     uniqList(cols)
     data.warm = cols
     stepSum, stepCnt = stepSum + total, stepCnt + (B + 1)
@@ -1454,6 +1601,7 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
       local rawG = lchColor(C.lerp(dark.L, light.L, t), Cc, H)
       cols[i] = withTargetLuma(rawG, C.lerp(darkY, lightY, t))
     end
+    P.tagTones(data, cols, "gray")
     uniqList(cols)
     data.gray = cols
   end
@@ -1765,6 +1913,10 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
           local rawC = pickAt(pts, cum, stepB * k)
           cols[k] = withTargetLuma(rawC, C.lerp(startY, targetEndY, k / n))
         end
+        local partner
+        if isEarthBrown and earthWithSkin then partner = hasSkin and "skin" or "sand" end
+        if isVioletClean and violetWithPink then partner = hasPink and "pink" or "lilac" end
+        P.tagTones(data, cols, sl.f.id, nil, nil, partner)
         uniqList(cols)
         data.branches[#data.branches + 1] = {route=route, idx=idx, colors=cols}
       end
@@ -1902,15 +2054,33 @@ local function generatePaletteSet(totalColors, famsMap, seed, bridgePct)
     end
   end
 
-  return data
+  return P.tintSet(data, tint)
 end
 
 -- Fase 2: acomoda el MISMO conjunto de colores segun el layout.
 -- Regla: dos cuadros solo quedan pegados si son pasos consecutivos de una misma rampa.
-local function buildProceduralGrid(totalColors, famsMap, layoutMode, seed, bridgePct)
+local function buildProceduralGrid(totalColors, famsMap, layoutMode, seed, bridgePct, tint, impacts)
   local g = {}
   if layoutMode == "Vacio" then return g end
-  local data = generatePaletteSet(totalColors, famsMap, seed, bridgePct)
+  local data = generatePaletteSet(totalColors, famsMap, seed, bridgePct, tint)
+  if impacts and data.tones then
+    for _, tone in ipairs(data.tones) do
+      local links = tint.links[tone.family]
+      local mixed = tone.row[tone.index]
+      if links and C.rgbKey(mixed) ~= C.rgbKey(tone.base) then
+        local others = plainTable(links)
+        for id, rule in pairs(links) do
+          others[id] = nil
+          local without = P.tintColor(tone.base, tone.zone, others, tint.limit)
+          others[id] = rule
+          if C.rgbKey(without) ~= C.rgbKey(mixed) then
+            impacts[id] = impacts[id] or {}
+            impacts[id][C.rgbKey(mixed)] = true
+          end
+        end
+      end
+    end
+  end
 
   local function inb(x, y) return x >= 1 and x <= GRID_COLS and y >= 1 and y <= GRID_ROWS end
   local function occ(x, y) return inb(x, y) and g[cellKey(x, y)] ~= nil end
@@ -2393,6 +2563,9 @@ local function makeSnap(pst)
     contrast = pst.contrast,
     bridgePct = pst.bridgePct,
     totalColors = pst.totalColors,
+    tint = P.tintSettings(pst.tint), tintMask = pst.tintMask,
+    layoutMode = pst.layoutMode, seed = pst.seed, fams = plainTable(pst.fams),
+    importedPalette = pst.importedPalette,
     customEdited = pst.customEdited,
   }
 end
@@ -2404,6 +2577,9 @@ local function applySnap(pst, snap)
   pst.contrast = snap.contrast
   if snap.bridgePct ~= nil then pst.bridgePct = snap.bridgePct end
   if snap.totalColors ~= nil then pst.totalColors = snap.totalColors end
+  pst.tint, pst.tintMask = snap.tint, snap.tintMask
+  pst.seed, pst.fams, pst.layoutMode = snap.seed, snap.fams, snap.layoutMode
+  pst.importedPalette = snap.importedPalette
   pst.customEdited = snap.customEdited
   pst.anchor = nil
   pst.lastBridge = nil
@@ -2443,11 +2619,16 @@ function P.bakeGrading()
   pst.contrast = 100
 end
 
+function P.generateGrid(pst)
+  pst.tintMask = {}
+  return buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct, pst.tint, pst.tintMask)
+end
+
 function P.regenerate(saveUndo)
   local pst = state.pal
   if saveUndo and next(pst.baseGrid) ~= nil then P.pushUndo() end
   pst.importedPalette = nil
-  pst.baseGrid = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+  pst.baseGrid = P.generateGrid(pst)
   pst.customEdited = false
   pst.anchor = nil
   pst.lastBridge = nil
@@ -2458,7 +2639,7 @@ end
 function P.buildPalette()
   local pst = state.pal
   if not pst.customEdited and next(pst.baseGrid) == nil and pst.layoutMode ~= "Vacio" then
-    pst.baseGrid = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+    pst.baseGrid = P.generateGrid(pst)
   end
   local grid = {}
   local seen = {}
@@ -2487,7 +2668,7 @@ function P.randomize()
   pst.hueOffset = 0
   pst.satScale = 100
   pst.contrast = 100
-  pst.baseGrid = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+  pst.baseGrid = P.generateGrid(pst)
   pst.customEdited = false
   pst.anchor = nil
   pst.lastBridge = nil
@@ -2587,7 +2768,7 @@ function P.randomizeWild()
   pst.bridgePct   = clamp(bPct, 0, 100)
   pst.hueOffset   = clamp(hOff, -180, 180)
   pst.seed        = (pst.seed or 1) + 7 + math.random(1, 199)
-  pst.baseGrid    = buildProceduralGrid(pst.totalColors, pst.fams, pst.layoutMode, pst.seed, pst.bridgePct)
+  pst.baseGrid    = P.generateGrid(pst)
   pst.customEdited = false
   pst.anchor      = nil
   pst.lastBridge  = nil
@@ -3082,6 +3263,252 @@ function P.loadFavoriteSlot(slotIdx)
   return true
 end
 
+-- Vista de solo lectura. Usar exclusivamente coincidencias RGB de la cel activa.
+function P.tintCelPreview()
+  local cel = app.activeCel
+  if not cel or (cel.layer and cel.layer.isTilemap) then return end
+  local src = cel.image
+  if not src or src.width * src.height > 65536 then return end
+  local w, h = src.width, src.height
+  local original = Image(w, h, ColorMode.RGB)
+  original:clear(0)
+  local indexed = src.colorMode == ColorMode.INDEXED
+  local sprite = app.activeSprite
+  local palette = indexed and sprite.palettes[1]
+  if indexed then
+    for _, pal in ipairs(sprite.palettes) do
+      if pal.frame and pal.frame.frameNumber <= cel.frame.frameNumber then palette = pal end
+    end
+  end
+  if not indexed and src.colorMode ~= ColorMode.RGB then return end
+  local pc = app.pixelColor
+  local groups = {}
+  for pixel in src:pixels() do
+    local value = pixel()
+    if indexed then
+      local opaque = cel.layer and cel.layer.isBackground
+      local c = (opaque or value ~= sprite.transparentColor) and value < #palette and palette:getColor(value)
+      value = c and pc.rgba(c.red, c.green, c.blue, c.alpha) or 0
+    end
+    local alpha = pc.rgbaA(value)
+    if alpha > 0 then
+      original:drawPixel(pixel.x, pixel.y, value)
+      local key = C.rgbKey(Color{r=pc.rgbaR(value), g=pc.rgbaG(value), b=pc.rgbaB(value)})
+      groups[key] = groups[key] or {}
+      table.insert(groups[key], {pixel.x, pixel.y, alpha})
+    end
+  end
+  return function(mapping)
+    local result, count = nil, 0
+    for key, col in pairs(mapping) do
+      if groups[key] and C.rgbKey(col) ~= key then
+        if not result then result = Image(original) end
+        for _, p in ipairs(groups[key]) do
+          result:drawPixel(p[1], p[2], pc.rgba(col.red, col.green, col.blue, p[3]))
+          count = count + 1
+        end
+      end
+    end
+    return original, result or original, count
+  end
+end
+
+function P.openTint()
+  local pst = state.pal
+  if pst.customEdited or pst.layoutMode == "Vacio" then
+    app.alert(tr("Tinte usa familias generadas. Guarda este mapa en Favoritas y genera una paleta con Azar para usarlo.",
+                 "Tint uses generated families. Save this map to Favorites and use Rand to generate a palette first."))
+    return
+  end
+  local cfg = P.tintSettings(pst.tint)
+  local function generate(opts)
+    return generatePaletteSet(pst.totalColors, pst.fams, pst.seed, pst.bridgePct, opts)
+  end
+  local base = generate({enabled=true, limit=0, links={}})
+  local classic = generate({preview=true, enabled=false})
+  local original = pst.tint.enabled and generate(pst.tint) or classic
+  local function grade(col)
+    return gradeColor(col, pst.hueOffset, pst.satScale, pst.contrast)
+  end
+  local names, ids, targets, sources = {}, {}, {}, {}
+  local counts = {}
+  for _, tone in ipairs(base.tones) do counts[tone.family] = (counts[tone.family] or 0) + 1 end
+  for _, def in ipairs(FAMILIES) do
+    local name = tr(def.es, def.en)
+    if def.id == "violet" then name = tr("Violeta", "Violet") end
+    names[def.id], ids[name] = name, def.id
+    sources[#sources+1] = name
+    if counts[def.id] then targets[#targets+1] = name end
+  end
+  if #targets == 0 then
+    app.alert(tr("Sube Colores para crear una rampa.", "Increase Colors to create a ramp."))
+    return
+  end
+  local dst = counts[cfg.target] and cfg.target or (counts.skin and "skin" or ids[targets[1]])
+  local src = names[cfg.source] and cfg.source or "violet"
+  if src == dst then src = dst == "gold" and "blue" or "gold" end
+  local dlg = Dialog{title=tr("Tinte por familia", "Family tint")}
+  local busy, mute = false, false
+  local keys = {"shadow", "mid", "light"}
+  local before, after, samples, changed, linkCount
+  local ok, celPreview = pcall(P.tintCelPreview)
+  if not ok then celPreview = nil end
+
+  local function update()
+    local row = cfg.links[dst] or {}
+    local selected = row[src]
+    if mute then row[src] = nil end
+    local preview = cfg.enabled and P.tintSet(base, cfg) or classic
+    if mute then row[src] = selected end
+    samples, linkCount = {}, 0
+    local mapping = {}
+    for _, rule in pairs(row) do
+      if rule[1]+rule[2]+rule[3] > 0 then linkCount = linkCount + 1 end
+    end
+    for i, tone in ipairs(base.tones) do
+      local old = original.tones[i]
+      local new = preview.tones[i]
+      if old and new then
+        local a, b = grade(old.row[old.index]), grade(new.row[new.index])
+        mapping[C.rgbKey(a)] = b
+        if tone.family == dst then
+          samples[#samples+1] = {a, b, tone.y}
+        end
+      end
+    end
+    table.sort(samples, function(a,b) return a[3] < b[3] end)
+    if celPreview then before, after, changed = celPreview(mapping) end
+    dlg:modify{id="apply", enabled=not mute}
+    dlg:repaint()
+  end
+
+  local function sync()
+    busy = true
+    local v = (cfg.links[dst] or {})[src] or {0,0,0}
+    dlg:modify{id="source", option=names[src]}
+    dlg:modify{id="target", option=names[dst]}
+    for j, key in ipairs(keys) do dlg:modify{id=key, value=v[j]} end
+    dlg:modify{id="manual", selected=cfg.enabled}
+    dlg:modify{id="mute", selected=false, enabled=cfg.enabled and v[1]+v[2]+v[3]>0}
+    mute, busy = false, false
+    update()
+  end
+
+  local function onSlide()
+    if busy then return end
+    local data = dlg.data
+    cfg.links[dst] = cfg.links[dst] or {}
+    cfg.links[dst][src] = {data.shadow, data.mid, data.light}
+    cfg.limit = data.limit
+    cfg.enabled = true
+    busy = true
+    dlg:modify{id="manual", selected=true}
+    dlg:modify{id="mute", selected=false, enabled=data.shadow+data.mid+data.light>0}
+    busy, mute = false, false
+    update()
+  end
+
+  dlg:combobox{id="target", label=tr("Recibe", "Target"), options=targets, option=names[dst],
+    onchange=function()
+      if busy then return end
+      dst = ids[dlg.data.target]
+      for _, def in ipairs(FAMILIES) do
+        local rule = (cfg.links[dst] or {})[def.id]
+        if rule and rule[1]+rule[2]+rule[3] > 0 then src = def.id; break end
+      end
+      if dst == src then src = dst == "gold" and "blue" or "gold" end
+      sync()
+    end}
+  dlg:newrow()
+  dlg:combobox{id="source", label=tr("Tinte de", "Tint from"), options=sources, option=names[src],
+    onchange=function()
+      if busy then return end
+      local nextId = ids[dlg.data.source]
+      if nextId ~= dst then src = nextId end
+      sync()
+    end}
+  local labels = {tr("Sombras %", "Shadows %"), tr("Medios %", "Midtones %"), tr("Luces %", "Lights %")}
+  for j, key in ipairs(keys) do
+    dlg:newrow()
+    dlg:slider{id=key, label=labels[j], min=0, max=100, value=0, onchange=onSlide}
+  end
+  dlg:newrow()
+  dlg:slider{id="limit", label=tr("Tope total %", "Total cap %"), min=0, max=100, value=cfg.limit, onchange=onSlide}
+  dlg:newrow()
+  dlg:check{id="manual", text=tr("Mezcla dirigida", "Directed mixing"), selected=cfg.enabled,
+    onclick=function() if not busy then cfg.enabled = dlg.data.manual; sync() end end}
+  dlg:check{id="mute", text=tr("Sin este tinte", "Mute this tint"), selected=false,
+    onclick=function() if not busy then mute = dlg.data.mute; update() end end}
+  dlg:newrow()
+  dlg:canvas{id="comparison", width=276, height=celPreview and 121 or 56,
+    onpaint=function(ev)
+      local gc = ev.context
+      local w = gc.width
+      gc.color = PAL.surface
+      gc:fillRect(Rectangle(0,0,w,gc.height))
+      if not samples then return end
+      gc.color = PAL.text
+      local message = cfg.enabled and (names[dst] .. "  " .. tr("Tintes: ", "Tints: ") .. linkCount)
+                                  or tr("Clasico - influencia por Conexion", "Classic - influence by Connect")
+      if cfg.enabled and #samples == 1 then message = message .. tr("  Solo medios", "  Midtones only") end
+      if cfg.enabled and #samples == 2 then message = message .. tr("  Sombras y luces", "  Shadows and lights") end
+      gc:fillText(message,4,3)
+      for row=1,2 do
+        local y = 18 + (row-1)*17
+        gc.color = PAL.text
+        gc:fillText(row==1 and tr("Antes", "Before") or tr("Ahora", "After"),4,y+2)
+        for i, pair in ipairs(samples) do
+          local x = 50 + math.floor((w-54)*(i-1)/#samples)
+          local x2 = 50 + math.floor((w-54)*i/#samples)
+          gc.color = pst.grayView and C.toGray(pair[row]) or pair[row]
+          gc:fillRect(Rectangle(x,y,x2-x,16))
+        end
+      end
+      if before and changed > 0 then
+        local half = w // 2
+        local scale = math.min((half-4)/before.width, 62/before.height)
+        if scale >= 1 then scale = math.floor(scale) end
+        local iw, ih = math.max(1, math.floor(0.5+before.width*scale)), math.max(1, math.floor(0.5+before.height*scale))
+        for i, img in ipairs({before,after}) do
+          gc:drawImage(img, 0, 0, img.width, img.height, (i-1)*half+(half-iw)//2, 55+(62-ih)//2, iw, ih)
+        end
+      elseif before then
+        gc.color = PAL.dim
+        gc:fillText(tr("La cel activa conserva sus colores.", "The active cel keeps its colors."),4,69)
+        gc:fillText(tr("La vista usa coincidencias RGB exactas.", "Preview uses exact RGB matches."),4,85)
+      end
+    end}
+  dlg:newrow()
+  dlg:button{text=tr("Quitar par", "Clear pair"), onclick=function()
+    if cfg.links[dst] then cfg.links[dst][src] = nil end
+    sync()
+  end}
+  dlg:button{text=tr("Limpiar tintes", "Clear tints"), onclick=function()
+    cfg.links, cfg.enabled = {}, true
+    sync()
+  end}
+  dlg:button{text=tr("Ejemplo piel", "Skin preset"), enabled=counts.skin ~= nil, onclick=function()
+    dst, src = "skin", "violet"
+    cfg.enabled = true
+    cfg.links.skin = cfg.links.skin or {}
+    cfg.links.skin.violet = {30,8,0}
+    cfg.links.skin.gold = {0,5,20}
+    sync()
+  end}
+  dlg:newrow()
+  dlg:button{id="apply", text=tr("Aplicar al mapa", "Apply to map"), focus=true}
+  dlg:button{id="cancel", text=tr("Cancelar", "Cancel")}
+  sync()
+  dlg:show{wait=true}
+  if dlg.data.apply then
+    P.pushUndo()
+    cfg.target, cfg.source = dst, src
+    pst.tint = P.tintSettings(cfg)
+    P.regenerate(false)
+    F.savePrefs()
+  end
+end
+
 function P.openFavoritesPopup()
   local pst = state.pal
   local favDlg
@@ -3257,7 +3684,7 @@ collectOrderedGridColors = function(pst, seenInit)
   end
 
   if not pst.customEdited and pst.layoutMode ~= "Vacio" then
-    local data = generatePaletteSet(pst.totalColors, pst.fams, pst.seed, pst.bridgePct)
+    local data = generatePaletteSet(pst.totalColors, pst.fams, pst.seed, pst.bridgePct, pst.tint)
     if data.mode == "loose" then
       for _, ramp in ipairs(data.ramps or {}) do
         for _, col in ipairs(ramp) do pushCol(grade(col)) end
@@ -3355,11 +3782,18 @@ function P.applyFullPalette(replaceExisting)
   app.transaction(replaceExisting and "Reemplazar paleta" or "Agregar paleta del mapa", function()
     local pal = spr.palettes[1]
     if replaceExisting then
-      local offset = (spr.colorMode == ColorMode.INDEXED) and 1 or 0
-      pal:resize(#list + offset)
-      if offset == 1 then pal:setColor(0, Color{r=0, g=0, b=0, a=0}) end
-      for i, col in ipairs(list) do
-        pal:setColor(i - 1 + offset, col)
+      local transparent = spr.colorMode == ColorMode.INDEXED and spr.transparentColor or nil
+      local size = #list
+      if transparent then
+        size = math.max(size + 1, transparent + 1)
+      end
+      pal:resize(size)
+      if transparent then pal:setColor(transparent, Color{r=0, g=0, b=0, a=0}) end
+      local index = 0
+      for _, col in ipairs(list) do
+        if index == transparent then index = index + 1 end
+        pal:setColor(index, col)
+        index = index + 1
       end
     else
       local startIdx = #pal
@@ -3451,6 +3885,7 @@ function P.ensureLayout(w, h)
   palZones.randBtn = Rectangle(x, 3, 38, 16); x = x + 40
   palZones.wildBtn = Rectangle(x, 3, 32, 16); x = x + 34
   palZones.grayBtn = Rectangle(x, 3, 34, 16); x = x + 36
+  palZones.tintBtn = Rectangle(x, 3, 43, 16); x = x + 45
   palZones.hintX   = x
 
   -- Filas 2..5: Selector de 20 familias de color (4 filas x 5 columnas)
@@ -3534,6 +3969,13 @@ end
 
 -- Cuadro flotante informativo compartido (con ajuste automatico de lineas para cualquier ancho de ventana)
 local TOOLTIP_INFO = {
+  tint = function()
+    return tr("Tinte por familia", "Family tint"), {
+      tr("Elige quien recibe color y de que familia.", "Choose a target and a tint source."),
+      tr("Pasa el cursor por una familia para ver su efecto.", "Hover over a family to see its effect."),
+      tr("Desactiva Mezcla dirigida para volver al modo clasico.", "Uncheck Directed mixing to restore classic mode."),
+    }
+  end,
   mode = function(pst)
     return tr("Orden: ", "Layout: ") .. layoutModeLabel(pst.layoutMode) .. tr(" (clic cambia)", " (click to cycle)"), {
       tr("Red: Anillo horizontal unido en polos oscuro y claro.", "Web: Horizontal ring joined at dark and light poles."),
@@ -3717,6 +4159,7 @@ function P.onPaint(ev)
   drawBtn(gc, palZones.wildBtn, "Mix",                           false,           palHoverZone == "wild")
   drawBtn(gc, palZones.grayBtn, tr("Gris", "Gray"),              pst.grayView,    palHoverZone == "gray")
 
+  drawBtn(gc, palZones.tintBtn, tr("Tinte", "Tint"), pst.tint.enabled, palHoverZone == "tint")
   local hintTxt
   if pst.anchor then
     hintTxt = (pst.tool == "bridge") and (tr("Fin (", "End (") .. (pst.bridgeLen or 3) .. ")") or tr("Destino (Der:inv)", "Target (R:inv)")
@@ -3728,6 +4171,7 @@ function P.onPaint(ev)
   end
   local hsz = gc:measureText(hintTxt)
   gc.color = pst.anchor and PAL.pinGold or PAL.dim
+  if w - hsz.width - 4 < palZones.hintX then hintTxt = "" end
   gc:fillText(hintTxt, w - hsz.width - 4, 3 + math.floor((16 - hsz.height) / 2))
 
   -- 2. Chips de seleccion de familias con muestra real de su color (clic der = solo esa familia)
@@ -3795,6 +4239,8 @@ function P.onPaint(ev)
 
   local dupRects = {}
   local nearDupRects = {}
+  local source = palHoverZone and palHoverZone:match("^fam:(.+)$")
+  local affected = not pst.customEdited and pst.tint.enabled and pst.tintMask and pst.tintMask[source]
   for gy = 1, GRID_ROWS do
     for gx = 1, GRID_COLS do
       local col = pst.grid[cellKey(gx, gy)]
@@ -3805,6 +4251,12 @@ function P.onPaint(ev)
         local cRect = Rectangle(cx, cy, CELL_SZ, CELL_SZ)
         gc.color = pst.grayView and C.toGray(col) or col
         gc:fillRect(cRect)
+        if affected and affected[C.rgbKey(pst.baseGrid[cellKey(gx, gy)])] then
+          gc.color = Color{r=20, g=20, b=20}
+          gc:strokeRect(cRect)
+          gc.color = PAL.pinGold
+          gc:strokeRect(Rectangle(cx+1, cy+1, CELL_SZ-2, CELL_SZ-2))
+        end
         local ink = (C.luma(col) > 140) and PAL.markDark or PAL.markLight
         -- Marca superior-izquierda si es un falso duplicado (conector a distancia)
         if (gridCounts[rk] or 0) >= 2 then
@@ -3986,6 +4438,7 @@ function P.onPaint(ev)
       if palHoverZone == "mode" then anchorR = palZones.modeBtn
       elseif palHoverZone == "rand" then anchorR = palZones.randBtn
       elseif palHoverZone == "wild" then anchorR = palZones.wildBtn
+      elseif palHoverZone == "tint" then anchorR = palZones.tintBtn
       elseif palHoverZone == "gray" then anchorR = palZones.grayBtn
       elseif palHoverZone == "favAdd" then anchorR = palZones.favAddBtn
       elseif palHoverZone == "fav" then anchorR = palZones.favBtn
@@ -4041,6 +4494,9 @@ function P.onMouseDown(ev)
   elseif palZones.wildBtn and contains(ev.x, ev.y, palZones.wildBtn) then
     pst.importedPalette = nil
     P.randomizeWild()
+    return
+  elseif contains(ev.x, ev.y, palZones.tintBtn) then
+    P.openTint()
     return
   elseif contains(ev.x, ev.y, palZones.grayBtn) then
     pst.grayView = not pst.grayView
@@ -4319,6 +4775,7 @@ function P.onMouseMove(ev)
   if contains(ev.x, ev.y, palZones.modeBtn) then hz = "mode"
   elseif contains(ev.x, ev.y, palZones.randBtn) then hz = "rand"
   elseif palZones.wildBtn and contains(ev.x, ev.y, palZones.wildBtn) then hz = "wild"
+  elseif contains(ev.x, ev.y, palZones.tintBtn) then hz = "tint"
   elseif contains(ev.x, ev.y, palZones.grayBtn) then hz = "gray"
   elseif palZones.favAddBtn and contains(ev.x, ev.y, palZones.favAddBtn) then hz = "favAdd"
   elseif palZones.favBtn and contains(ev.x, ev.y, palZones.favBtn) then hz = "fav"
@@ -4597,6 +5054,7 @@ function P.toggleWindow()
       end
       savedPalPos = {x=px, y=py}
       sub.bounds = Rectangle(px, py, reqW + palChromeW, reqH + palChromeH)
+      pcall(fitSavedWindow,sub,recoverWindow)
     end
   end)
   F.repaint()
@@ -4738,7 +5196,7 @@ function F.savePrefs()
     palVer=4, layoutMode=pst.layoutMode, totalColors=pst.totalColors, bridgePct=pst.bridgePct,
     bridgeLen=pst.bridgeLen,
     hueOffset=pst.hueOffset, satScale=pst.satScale, contrast=pst.contrast,
-    seed=pst.seed, fams=pst.fams, favorites=pst.favorites,
+    seed=pst.seed, fams=pst.fams, tint=pst.tint, favorites=pst.favorites,
   }
   if savedPalPos then palEntry.x, palEntry.y = savedPalPos.x, savedPalPos.y end
 
@@ -5597,6 +6055,7 @@ pcall(function()
     local y = savedPos and savedPos.y or b.y
     savedPos = {x=x, y=y}
     dlg.bounds = Rectangle(x, y, reqW + chromeW, reqH + chromeH)
+    pcall(fitSavedWindow,dlg,recoverWindow)
   end
 end)
 
